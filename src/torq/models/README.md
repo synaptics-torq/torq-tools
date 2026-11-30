@@ -81,6 +81,8 @@ Configuration, tokenizer files, chat templates, embeddings and vocabulary tables
 
 Gemma and Liquid can emit a fixed-N-token prefill companion alongside the single-token decoder. It accepts `[1, N]` token IDs or `[1, N, hidden]` embeddings and a `[1, 1]` start position, updates N cache rows and returns the final position's output. Decode and prefill share cache state. The runner loads a neighboring prefill model automatically, processes full prompt chunks through it, and uses the decode model for the remainder and generation. For VMFB runners that lack shape metadata, supply `prefill_size=` explicitly. Validation compares chunked inference with the unedited dynamic source.
 
+Above 256 tokens of context (`--max-gen-tokens`), torq-compiler releases before 3.0.0 miscompile the prefill model's chunked attention, and the export warns when it compiles with one. Prefill prompts one token at a time with these compilers, for example by disabling the prefill model with `--batch-prefill 0`.
+
 The Gemma prefill model shares the separate LM head. Liquid's prefill stays fused and returns logits directly; its short-conv caches are updated along with attention caches.
 
 ## Read-only KV cache

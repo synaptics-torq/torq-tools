@@ -49,6 +49,7 @@ from ._graph import LiquidOnnxGraphEditor
 from ._inference import LiquidDynamic, LiquidStatic
 from ...graph_edit.harness import EditSpec, GraphEditHarness, ctx, render_graph_edit_plan
 from ...model_export.onnx import OnnxModelExporterBase
+from ...model_export.validation import validate_long_context
 from ...utils.onnx import external_data_cwd
 
 
@@ -1343,6 +1344,8 @@ class LiquidModelExporter(OnnxModelExporterBase):
                 self._logger.info("(ONNX-validation) [iter %d, %.3f ms] %s", i, runner.last_infer_time / 1e6, res)
             except Exception as e:
                 self._logger.error("(ONNX-validation) [iter %d] failed: %s", i, e)
+        if self._static_models and val_runner is not None:
+            validate_long_context(self._logger, runner, val_runner, self._max_gen_tokens)
 
     def dynamic_quantize_models(
         self,

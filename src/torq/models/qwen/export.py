@@ -48,6 +48,7 @@ from ...model_export.onnx import (
     ORTOptimizerConfig,
     OnnxModelExporterBase,
 )
+from ...model_export.validation import validate_long_context
 from ...utils.logging import configure_logging
 
 
@@ -941,6 +942,8 @@ class QwenModelExporter(OnnxModelExporterBase):
                 iteration,
                 result,
             )
+        if self._static_models:
+            validate_long_context(self._logger, runner, reference_runner, self._max_gen_tokens)
 
     def _infer_converted_shapes(
         self,

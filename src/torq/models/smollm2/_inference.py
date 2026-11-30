@@ -83,7 +83,7 @@ class SmolLM2Base:
         self._nl_token_id: int = self._tokenizer.encode("\n").ids[0]
 
     def _tokenize_input(self, input: str, role: str | None = None) -> list[int]:
-        if not self._instruct_model:
+        if not self._instruct_model or role is None:
             return self._tokenizer.encode(input).ids
         if role == "assistant":
             return self._tokenizer.encode(self._bos_token + role + "\n").ids

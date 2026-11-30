@@ -10,9 +10,12 @@ from typing import Final
 
 import numpy as np
 
+from ..graph_edit.edits import PrecomputeRotaryTables
+
 __all__ = [
     "VALIDATION_PROMPTS",
     "validate_decoder_only_onnx",
+    "validate_long_context",
 ]
 
 # Simple dataset to test functional equivalence.
@@ -63,8 +66,8 @@ def validate_decoder_only_onnx(
     first output is then hidden states rather than logits. `prefill_model_path`
     uses the fixed-size prefill model for complete prompt chunks. `max_inp_len`
     can allow a complete tool prompt larger than one chunk; `runner_kwargs`
-    supplies the same tool definitions to both runners. `sliding_window` adds
-    a teacher-forced logit comparison across the window boundary for static exports.
+    supplies the same tool definitions to both runners. Static exports also get
+    the teacher-forced logit comparison of `validate_long_context`.
     """
     n_threads = n_threads or os.cpu_count()
     max_inp_len = max_inp_len if max_inp_len is not None else prefill_size
@@ -135,14 +138,20 @@ def validate_decoder_only_onnx(
         runner.avg_infer_time / 1e6
     )
 
-    if static_models and sliding_window is not None and max_gen_tokens > sliding_window:
-        _validate_long_context(logger, runner, val_runner, sliding_window, max_gen_tokens)
+    if static_models:
+        validate_long_context(logger, runner, val_runner, max_gen_tokens, sliding_window)
 
 
-def _validate_long_context(logger, runner, reference, window: int, capacity: int):
-    """Compare logits on one long prompt and a reference-forced continuation."""
+def validate_long_context(logger, runner, reference, capacity: int, window: int | None = None):
+    """Compare logits on one long prompt and a reference-forced continuation.
+
+    Runs past the exact bf16 rotary positions (``PrecomputeRotaryTables``) and the
+    sliding ``window``, if any. Capacities without either have nothing to check.
+    """
+    if window is None and capacity <= PrecomputeRotaryTables.EXACT_BF16_POSITIONS:
+        return
     # Repeated natural text makes a deterministic prompt without tokenizer-specific IDs.
-    target = min(window + 65, capacity)
+    target = min(max(window or 0, PrecomputeRotaryTables.EXACT_BF16_POSITIONS) + 65, capacity)
     prompt = reference._tokenize_input("The quick brown fox jumps over the lazy dog. " * target)
     prompt = prompt[:max(1, target - 32)]
     runner._kv_cache = runner._init_cache()

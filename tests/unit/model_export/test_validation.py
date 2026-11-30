@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from torq.model_export.validation import _validate_long_context
+from torq.model_export.validation import validate_long_context
 
 
 def test_long_context_uses_reference_tokens_and_checks_boundary():
@@ -37,8 +37,15 @@ def test_long_context_uses_reference_tokens_and_checks_boundary():
 
     logger = SimpleNamespace(info=lambda *args: None)
     runner, reference = Runner(), Runner()
-    _validate_long_context(logger, runner, reference, 4, 16)
+    validate_long_context(logger, runner, reference, 16, 4)
     assert runner.seen == reference.seen
     assert len(runner.seen) == 16
     with pytest.raises(ValueError, match="position 4"):
-        _validate_long_context(logger, Runner(fail=True), reference, 4, 16)
+        validate_long_context(logger, Runner(fail=True), reference, 16, 4)
+
+    # Without a window, only capacities past the exact bf16 positions are checked.
+    runner, reference = Runner(), Runner()
+    validate_long_context(logger, runner, reference, 256)
+    assert runner.seen == []
+    validate_long_context(logger, runner, reference, 300)
+    assert len(runner.seen) == 300
