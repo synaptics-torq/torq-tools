@@ -94,13 +94,19 @@ class DecoderOnlyRunner(ABC):
     @abstractmethod
     def _init_cache(self) -> dict[str, np.ndarray]: ...
 
+    # Read-only caches that hold only the last rows of a sliding window. The new rows
+    # of a step wrap around them at ``position % capacity``.
+    _ring_caches: frozenset[str] = frozenset()
+
     def _update_cache(self, new_values: list[np.ndarray], start_pos: int):
         row_axis = next((a for cache, value in zip(self._kv_cache.values(), new_values)
                          for a, (n, c) in enumerate(zip(value.shape, cache.shape)) if n < c), None)
         for k, v in zip(self._kv_cache.keys(), new_values):
             cache = self._kv_cache[k]
+            ring = k in self._ring_caches
             rows_axis = next((a for a, (n, c) in enumerate(zip(v.shape, cache.shape)) if n < c), None)
-            if rows_axis is None and row_axis is not None and cache.shape[row_axis] < self._max_gen_tokens:
+            if rows_axis is None and ring:
+                # A chunk that fills a whole ring has the cache's shape.
                 rows_axis = row_axis
             if rows_axis is None:
                 self._kv_cache[k] = v
@@ -108,8 +114,8 @@ class DecoderOnlyRunner(ABC):
                 # Read-only KV cache graphs output only the new rows.
                 index = [slice(None)] * cache.ndim
                 length, count = cache.shape[rows_axis], v.shape[rows_axis]
-                offset = start_pos % length if length < self._max_gen_tokens else start_pos
-                if start_pos < 0 or count > length or (offset + count > length and length >= self._max_gen_tokens):
+                offset = start_pos % length if ring else start_pos
+                if start_pos < 0 or count > length or (offset + count > length and not ring):
                     raise ValueError("KV cache write exceeds capacity")
                 first = min(count, length - offset)
                 source = [slice(None)] * v.ndim

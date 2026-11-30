@@ -35,6 +35,23 @@ DEFAULT_SYS_PROMPT: Final[str] = (
 )
 
 
+def sliding_attention(
+    window: int | None,
+    layer_types: list[str] | None,
+    pattern: int | None,
+    num_layers: int,
+    max_gen_tokens: int,
+) -> tuple[int | None, frozenset[int]]:
+    """The sliding window and layers of a static export; none if the context fits in the window."""
+    if window is None or max_gen_tokens <= window:
+        return None, frozenset()
+    if layer_types is not None:
+        return window, frozenset(i for i, kind in enumerate(layer_types) if kind == "sliding_attention")
+    if pattern is None:
+        raise ValueError("Model config has a sliding window but neither layer_types nor sliding_window_pattern")
+    return window, frozenset(i for i in range(num_layers) if (i + 1) % pattern)
+
+
 def _default_repo_id(instruct_model: bool) -> str:
     repo_id = "google/gemma-3-270m"
     if instruct_model:
@@ -247,6 +264,13 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
         config_path = _resolve_asset_path(model.model_path, "config.json", repo_id, instruct_model)
         tokenizer_path = _resolve_asset_path(model.model_path, "tokenizer.json", repo_id, instruct_model)
         self._load_tool_template(tokenizer_path, tools)
+        with open(config_path) as f:
+            config = json.load(f)
+        _, ring_layers = sliding_attention(
+            config.get("sliding_window"), config.get("layer_types"), config.get("sliding_window_pattern"),
+            config["num_hidden_layers"], max_gen_tokens,
+        )
+        self._ring_caches = frozenset(f"past_key_values.{i}.key_value" for i in ring_layers)
         StaticDecoderOnlyRunner.__init__(
             self,
             model,

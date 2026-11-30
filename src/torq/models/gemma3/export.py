@@ -19,7 +19,7 @@ from tokenizers import Tokenizer
 from transformers import AutoConfig
 
 from . import FUNCTIONGEMMA_HF_REPO, GPTQ_HF_REPO, GPTQ_SOURCE_REPO, add_gemma3_export_args
-from ._inference import Gemma3Dynamic, Gemma3Static
+from ._inference import Gemma3Dynamic, Gemma3Static, sliding_attention
 from ._trim_vocab import (
     TrimmedVocabSpec,
     build_trimmed_vocab_spec,
@@ -323,16 +323,11 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             raise ValueError("Could not find logits output metadata for trimmed-vocab export")
 
     def _sliding_attention(self) -> tuple[int | None, frozenset[int]]:
-        window = getattr(self._config, "sliding_window", None)
-        if window is None or self._max_gen_tokens <= window:
-            return None, frozenset()
-        types = getattr(self._config, "layer_types", None)
-        if types is not None:
-            layers = frozenset(i for i, kind in enumerate(types) if kind == "sliding_attention")
-        else:
-            pattern = self._config.sliding_window_pattern
-            layers = frozenset(i for i in range(self._config.num_hidden_layers) if (i + 1) % pattern)
-        return window, layers
+        config = self._config
+        return sliding_attention(
+            getattr(config, "sliding_window", None), getattr(config, "layer_types", None),
+            getattr(config, "sliding_window_pattern", None), config.num_hidden_layers, self._max_gen_tokens,
+        )
 
     def graph_edit_blocks(self) -> dict[str, list[EditSpec]]:
         blocks: dict[str, list[EditSpec]] = {}
