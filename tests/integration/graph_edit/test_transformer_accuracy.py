@@ -311,7 +311,9 @@ def test_sliding_attention_rejects_unknown_layer_and_large_chunk():
 
     g = graph(nodes=[], inputs=[], outputs=[])
     with pytest.raises(ValueError, match="less than sliding_window"):
-        ReadOnlyKVCache(g, "test", 4, 1, 4, chunk_len=4, sliding_window=4)
+        ReadOnlyKVCache(g, "test", 4, 1, 4, chunk_len=4, sliding_window=4, sliding_layers=frozenset({0}))
+    # Without sliding layers the window bounds nothing.
+    ReadOnlyKVCache(g, "test", 4, 1, 4, chunk_len=4, sliding_window=4)
     node = gs.Node("Softmax", "unknown", inputs=[gs.Variable("scores")])
     edit = MaskFutureAttentionScores(g, "test", gs.Variable("position"), 16, onnx.TensorProto.FLOAT, sliding_window=4)
     with pytest.raises(ValueError, match="Cannot determine"):

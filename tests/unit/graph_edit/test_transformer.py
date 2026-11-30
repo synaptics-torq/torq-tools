@@ -329,6 +329,22 @@ def test_precompute_rotary_tables_matches_computed_rope(chunk):
             np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
 
+def test_precompute_rotary_tables_handles_unnamed_nodes():
+    g = _rotary_graph(1)
+    before = clone_graph(g)
+    for node in g.nodes:
+        node.name = ""
+    edit = PrecomputeRotaryTables(g, "unit", max_positions=1024)
+    for node in list(g.nodes):
+        edit(node)
+    g.cleanup().toposort()
+
+    assert [node.op for node in g.nodes].count("Sin") + [node.op for node in g.nodes].count("Cos") == 1
+    feeds = {"position_ids": np.array([[700]]), "x": np.ones((1, 1, 8), np.float32)}
+    for expected, actual in zip(run_model(before, feeds).values(), run_model(g, feeds).values()):
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
+
 def test_precompute_rotary_tables_keeps_exact_bf16_capacities():
     g = _rotary_graph(1)
     edit = PrecomputeRotaryTables(g, "unit", max_positions=PrecomputeRotaryTables.EXACT_BF16_POSITIONS)

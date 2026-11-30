@@ -959,7 +959,7 @@ class ReadOnlyKVCache(OnnxGraphEdit):
     def __post_init__(self):
         if self.ring_buffer and self.sliding_window is not None and self.sliding_window < 2:
             raise ValueError("ring buffers require sliding_window >= 2")
-        if self.sliding_window is not None and not 1 <= self.chunk_len < self.sliding_window:
+        if self.sliding_window is not None and self.sliding_layers and not 1 <= self.chunk_len < self.sliding_window:
             raise ValueError("chunk_len must be positive and less than sliding_window")
         return super().__post_init__()
 
@@ -1273,14 +1273,14 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
 
     @classmethod
     def _position_subgraph(cls, node: gs.Node) -> tuple[gs.Variable, list[gs.Node]] | None:
-        nodes: dict[str, gs.Node] = {}
+        nodes: dict[int, gs.Node] = {}
         leaves: dict[str, gs.Variable] = {}
         stack = [node]
         while stack:
             current = stack.pop()
-            if current.name in nodes:
+            if id(current) in nodes:
                 continue
-            nodes[current.name] = current
+            nodes[id(current)] = current
             for tensor in current.inputs:
                 if isinstance(tensor, gs.Constant) or not tensor.name:
                     continue
@@ -1295,7 +1295,7 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
             return None
         return positions, list(nodes.values())
 
-    def _angles(self, positions: gs.Variable, nodes: list[gs.Node], angle: gs.Variable) -> tuple[np.ndarray, tuple[int, ...]]:
+    def _angles(self, positions: gs.Variable, nodes: list[gs.Node], angle: gs.Variable) -> tuple[np.ndarray, tuple[int, ...]] | None:
         model = gs.export_onnx(gs.Graph(nodes=nodes, inputs=[positions], outputs=[angle], opset=self.graph.opset))
         session = make_cpu_session(model.SerializeToString())
         shape, count = positions.shape, int(np.prod(positions.shape))
@@ -1304,7 +1304,7 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
         rows = [run(np.arange(start, start + count)).reshape(count, -1) for start in range(0, self.max_positions, count)]
         # Row i must depend only on flattened position i.
         if not np.array_equal(run(np.arange(count)[::-1]).reshape(count, -1), rows[0][::-1]):
-            raise ValueError(f"{angle.name!r} is not position-major in {positions.name!r}")
+            return None
         return np.concatenate(rows)[:self.max_positions], out_shape
 
     def _onehot(self, name: str, digits: gs.Variable, size: int, dtype: np.dtype) -> gs.Variable:
@@ -1361,7 +1361,10 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
             return
         positions, nodes = found
         angle.dtype = angle.dtype or node.outputs[0].dtype
-        angles, shape = self._angles(positions, nodes, angle)
+        if (found := self._angles(positions, nodes, angle)) is None:
+            self._logger.warning("'%s' angle is not position-major in '%s', skipping", node.name, positions.name)
+            return
+        angles, shape = found
         count, dtype = int(np.prod(positions.shape)), angles.dtype
         angles = angles.astype(np.float64)
         offset, step = angles[0], (angles[-1] - angles[0]) / (len(angles) - 1)
@@ -1370,6 +1373,8 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
             return
 
         p = self._angle_parts(positions, count, offset, step, dtype)
+        # Unnamed nodes would give every replacement the same tensor names.
+        name = node.name or node.outputs[0].name
         # cos(a + b) = cos a cos b - sin a sin b;  sin(a + b) = sin a cos b + cos a sin b
         if node.op == "Cos":
             pairs, combine = ((p["cos_high"], p["cos_low"]), (p["sin_high"], p["sin_low"])), "Sub"
@@ -1377,18 +1382,18 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
             pairs, combine = ((p["sin_high"], p["cos_low"]), (p["cos_high"], p["sin_low"])), "Add"
         terms = [
             self.graph.layer(
-                name=f"{node.name}/rotary_term{i}", op="Mul", inputs=list(pair),
-                outputs=[gs.Variable(f"{node.name}/rotary_term{i}_out", dtype=dtype, shape=[count, angles.shape[1]])],
+                name=f"{name}/rotary_term{i}", op="Mul", inputs=list(pair),
+                outputs=[gs.Variable(f"{name}/rotary_term{i}_out", dtype=dtype, shape=[count, angles.shape[1]])],
             )[0]
             for i, pair in enumerate(pairs)
         ]
         combined = self.graph.layer(
-            name=f"{node.name}/rotary_{combine.lower()}", op=combine, inputs=terms,
-            outputs=[gs.Variable(f"{node.name}/rotary_combined", dtype=dtype, shape=[count, angles.shape[1]])],
+            name=f"{name}/rotary_{combine.lower()}", op=combine, inputs=terms,
+            outputs=[gs.Variable(f"{name}/rotary_combined", dtype=dtype, shape=[count, angles.shape[1]])],
         )[0]
         out = node.outputs[0]
         replacement = self.graph.layer(
-            name=node.name + "/rotary_reshape", op="Reshape", inputs=[combined, np.array(shape, dtype=np.int64)],
+            name=name + "/rotary_reshape", op="Reshape", inputs=[combined, np.array(shape, dtype=np.int64)],
             outputs=[gs.Variable(out.name + "_table", dtype=dtype, shape=list(shape))],
         )[0]
         rewire_consumers(out.outputs.copy(), out, replacement)
@@ -1468,6 +1473,10 @@ class ReplaceLegacyRotaryCache(OnnxGraphEdit):
         out = node.outputs[0]
         for consumer in list(out.outputs):
             if consumer.op != "Gather" or consumer.inputs[0] is not out or consumer.attrs.get("axis", 0) != 0:
+                self._logger.warning(
+                    "Rotary cache '%s' feeds '%s' (%s), not a row Gather; its lookup keeps a data-dependent Gather",
+                    node.name, consumer.name, consumer.op,
+                )
                 rewire_consumers([consumer], out, table)
                 continue
             positions = consumer.inputs[1]
@@ -1712,76 +1721,6 @@ class CombineKVCacheMixin:
         ).toposort()
         return self
 
-    def blend_combined_kv_in_place(self):
-        """
-        Update each combined ``key_value`` cache with one Where per layer.
-
-        ``combine_kv_io_tensors`` splits each ``[1, 2 * kv, S, D]`` cache input into K
-        and V, blends the new token into each with a Where, and concatenates the
-        results back into the cache output. Every step this copies the whole cache
-        three times. This rewrites each layer to::
-
-            present = Where(mask, Concat(new_k, new_v), past)   # one cache write
-            K, V    = Slice(present, heads [0, kv)), Slice(present, heads [kv, 2 kv))
-
-        Only the new ``[1, 2 * kv, 1, D]`` rows are concatenated. K and V are
-        contiguous head ranges of the cache, so the slices need no reshuffle.
-        """
-
-        tensors = self._graph.tensors()
-        layer = 0
-        while (combined_out := tensors.get(f"present.{layer}.key_value")) is not None:
-            concat = combined_out.inputs[0] if combined_out.inputs else None
-            past = tensors.get(f"past_key_values.{layer}.key_value")
-            key, value = tensors.get(f"present.{layer}.key"), tensors.get(f"present.{layer}.value")
-            if concat is None or concat.op != "Concat" or past is None or key is None or value is None:
-                raise ValueError(f"Layer {layer} does not have the combined KV pattern")
-
-            key_blend, value_blend = key.inputs[0], value.inputs[0]
-            if key_blend.op != "Where" or value_blend.op != "Where":
-                raise ValueError(f"Layer {layer} KV update is not a Where")
-            mask, new_key = key_blend.inputs[0], key_blend.inputs[1]
-            new_value = value_blend.inputs[1]
-
-            kv_heads = key.shape[1]
-            new_rows = self._graph.layer(
-                name=f"present.{layer}_new_kv_concat",
-                op="Concat",
-                attrs={"axis": 1},
-                inputs=[new_key, new_value],
-                outputs=[gs.Variable(f"present.{layer}.new_key_value", dtype=past.dtype,
-                                     shape=[1, 2 * kv_heads, 1, key.shape[3]])],
-            )[0]
-
-            # The combined Where writes the cache output directly.
-            concat.outputs.clear()
-            self._graph.layer(
-                name=f"present.{layer}_blend_kv",
-                op="Where",
-                inputs=[mask, new_rows, past],
-                outputs=[combined_out],
-            )
-
-            # Attention reads K and V as head ranges of the updated cache.
-            for tensor, blend, start in ((key, key_blend, 0), (value, value_blend, kv_heads)):
-                blend.outputs.clear()
-                self._graph.layer(
-                    name=f"{tensor.name}_from_present",
-                    op="Slice",
-                    inputs=[
-                        combined_out,
-                        np.array([start], dtype=np.int64),
-                        np.array([start + kv_heads], dtype=np.int64),
-                        np.array([1], dtype=np.int64),
-                    ],
-                    outputs=[tensor],
-                )
-            layer += 1
-
-        self._graph.cleanup().toposort()
-        self._logger.info("Blended %d combined KV caches in place", layer)
-        return self
-
     def split_transformer_layers(
         self,
         split_at: int,
@@ -1798,7 +1737,13 @@ class CombineKVCacheMixin:
         """
         if not 0 < split_at < num_layers:
             raise ValueError(f"split_at must be between 1 and {num_layers - 1}, got {split_at}")
-        boundary_name = residual_layer_boundaries(self._graph, num_layers)[split_at - 1].name
+        boundary = residual_layer_boundaries(self._graph, num_layers)[split_at - 1]
+        # The partitions declare the boundary as one fp32 token of the residual stream.
+        if boundary.dtype not in (None, np.float32) or boundary.shape not in (None, [1, 1, hidden_size]):
+            raise ValueError(
+                f"Layer boundary '{boundary.name}' is {boundary.dtype} {boundary.shape}, expected float32 [1, 1, {hidden_size}]"
+            )
+        boundary_name = boundary.name
 
         def partition(first_input: str, layers: range, last_output: str) -> gs.Graph:
             # Each partition gets its own independent graph copy.
