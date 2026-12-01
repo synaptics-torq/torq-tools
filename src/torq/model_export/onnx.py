@@ -45,6 +45,7 @@ from ..utils.onnx import (
     save_onnx,
 )
 from .cleanup import cleanup_onnx_model
+from ..graph_edit.edits import PrecomputeRotaryTables
 from ..graph_edit.harness import EditSpec, GraphEditHarness
 
 __all__ = [
@@ -229,6 +230,21 @@ class OnnxModelExporterBase(ABC):
         if getattr(self, "_batch_prefill", None) is None:
             return []
         return ["--torq-max-nss-programs-size", TORQ_MAX_NSS_PROGRAMS_SIZE]
+
+    def _warn_long_context_batch_prefill(self, compiler_path: str | os.PathLike | None = None) -> None:
+        """torq-compiler releases before 3.0.0 miscompile the batch prefill attention
+        once ``PrecomputeRotaryTables`` replaces its rotary subgraph."""
+        batch_prefill = getattr(self, "_batch_prefill", None)
+        if batch_prefill is None or getattr(self, "_max_gen_tokens", 0) <= PrecomputeRotaryTables.EXACT_BF16_POSITIONS:
+            return
+        version = get_iree_version(compiler_path) or ""
+        major = version.split(".")[0]
+        if "dev" not in version and major.isdigit() and int(major) < 3:
+            self._logger.warning(
+                "(Torq-export) torq-compiler %s miscompiles the %d-token prefill model above %d tokens of context "
+                "(fixed in 3.0.0); prefill prompts one token at a time with this compiler",
+                version, batch_prefill, PrecomputeRotaryTables.EXACT_BF16_POSITIONS,
+            )
 
     def _write_compile_flags_snapshot(self, variant_dir: str | os.PathLike, *, quantized: bool = False) -> None:
         """Record the auto-applied torq-compile flags in the variant dir. """
@@ -664,6 +680,7 @@ class OnnxModelExporterBase(ABC):
         torq_compile_args = self._model_compile_flags(quantized=quantized, compiler_path=compiler_path) + user_args
         if "--torq-max-nss-programs-size" not in torq_compile_args:
             torq_compile_args += self._auto_torq_compile_extras()
+        self._warn_long_context_batch_prefill(compiler_path)
         if self._torq_dir.exists():
             shutil.rmtree(self._torq_dir, ignore_errors=True)
         self._torq_dir.mkdir(parents=True, exist_ok=True)
