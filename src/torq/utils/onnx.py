@@ -503,12 +503,13 @@ def _set_external_data(tensor: onnx.TensorProto, **entries: str) -> None:
 
 
 def load_onnx_lazy(path: str | os.PathLike) -> onnx.ModelProto:
-    """Load ``path`` without reading its external data.
+    """Load external weights lazily, keeping integer controls inline.
 
     External tensors keep pointing into their data file, tagged with its
     directory (onnx's ``basepath`` key). ``gs.import_onnx`` wraps them in
     ``LazyValues``, so graph edits only read the weights they touch, and
-    ``save_onnx`` copies the rest file-to-file. Inline models load as usual.
+    ``save_onnx`` copies the rest file-to-file. INT32/INT64 initializers are
+    loaded inline because ONNX shape inference cannot read external controls.
     """
     path = Path(path).absolute()
     model = onnx.load(str(path), load_external_data=False)
@@ -517,6 +518,10 @@ def load_onnx_lazy(path: str | os.PathLike) -> onnx.ModelProto:
             entries = {e.key: e.value for e in tensor.external_data}
             entries["basepath"] = str(path.parent)
             _set_external_data(tensor, **entries)
+            if tensor.data_type in (onnx.TensorProto.INT32, onnx.TensorProto.INT64):
+                tensor.raw_data = _read_external_data(tensor)
+                del tensor.external_data[:]
+                tensor.ClearField("data_location")
     # Constant-node values are small: load them inline.
     for tensor in _get_attribute_tensors(model):
         if uses_external_data(tensor):
