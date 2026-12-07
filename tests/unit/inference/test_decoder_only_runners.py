@@ -3,15 +3,18 @@
 
 from pathlib import Path
 from dataclasses import replace
+import json
 
 import numpy as np
+import pytest
 
 from torq.inference.transformers import (
+    batch_prefill_sizes,
     DecoderOnlyConfig,
     DynamicDecoderOnlyRunner,
     StaticDecoderOnlyRunner,
 )
-from torq.models.gemma3._inference import Gemma3Dynamic
+from torq.models.gemma3._inference import Gemma3Dynamic, Gemma3Static
 from torq.models.smollm2._inference import SmolLM2Dynamic
 
 
@@ -322,7 +325,42 @@ def test_smollm2_stop_rules_are_preserved():
     assert runner._stop_decoding(7, [7]) is None
 
 
-def test_static_runner_wraps_each_ring_independently():
+def test_symbolic_prefill_chunks_one_model_and_checks_context(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"batch_prefill_sizes": [1, 3]}))
+
+    class ReadOnlyRunner(_FakeRunner):
+        def infer(self, inputs):
+            logits, *_ = super().infer(inputs)
+            ids = inputs["input_ids"]
+            rows = np.broadcast_to(ids[:, :, None, None], (1, ids.shape[1], 6, 5)).copy()
+            return [logits, rows, rows.copy()]
+
+    model = ReadOnlyRunner()
+    model.model_path = tmp_path / "model.onnx"
+    runner = _DemoStatic(model)
+    sampled = []
+    runner.sample_next_token = lambda logits: sampled.append(logits) or 0
+    _, position = runner._prefill_prompt(list(range(1, 8)))
+    assert position == 7
+    assert len(sampled) == 1  # only the final chunk is sampled
+    assert [call["input_ids"].shape[1] for call in model.calls] == [3, 3, 1]
+    assert [int(call["position_ids"][0, 0]) for call in model.calls] == [0, 3, 6]
+    for cache in runner._kv_cache.values():
+        np.testing.assert_array_equal(cache[0, :, 0, 0], range(1, 8))
+    with pytest.raises(ValueError, match="context capacity"):
+        runner._prefill_prompt([1, 2], start_seq_len=6)
+    with pytest.raises(ValueError, match="context capacity"):
+        runner._llm_step(1, 7)
+    assert len(model.calls) == 3
+    # A per-call generation limit does not shrink the context.
+    runner._run([1, 2, 3, 4], max_gen_tokens=2)
+    runner._prefill_prompt(list(range(1, 8)))
+    with pytest.raises(ValueError, match="companion"):
+        _DemoStatic(model, prefill_model=_FakeRunner(), prefill_size=3)
+
+
+@pytest.mark.parametrize("count, expected", [(3, [2, 3, 1]), (5, [5, 3, 4])])
+def test_static_runner_wraps_each_ring_independently(count, expected):
     runner = _DemoStatic(_FakeRunner())
     runner._ring_caches = frozenset({"ring"})
     runner._kv_cache = {
@@ -331,10 +369,33 @@ def test_static_runner_wraps_each_ring_independently():
         # A full conv state (LFM2) that is shorter than the context on the rows axis.
         "conv": np.zeros((1, 4, 3), np.float32),
     }
-    values = np.arange(3, dtype=np.float32).reshape(1, 3, 1, 1) + 1
-    rows = np.broadcast_to(values, (1, 3, 6, 5)).copy()
+    values = np.arange(count, dtype=np.float32).reshape(1, count, 1, 1) + 1
+    rows = np.broadcast_to(values, (1, count, 6, 5)).copy()
     conv = np.arange(12, dtype=np.float32).reshape(1, 4, 3)
+    if count > 3:
+        # Static companions were not built to mask a window inside a chunk.
+        with pytest.raises(ValueError, match="capacity"):
+            runner._update_cache([rows, rows, conv], 2)
+        runner._batch_prefill_sizes = (1, count)
     runner._update_cache([rows, rows, conv], 2)
-    np.testing.assert_array_equal(runner._kv_cache["ring"][0, :, 0, 0], [2, 3, 1])
-    np.testing.assert_array_equal(runner._kv_cache["global"][0, :, 0, 0], [0, 0, 1, 2, 3, 0, 0])
+    np.testing.assert_array_equal(runner._kv_cache["ring"][0, :, 0, 0], expected)
+    np.testing.assert_array_equal(runner._kv_cache["global"][0, 2:2+count, 0, 0], range(1, count+1))
     np.testing.assert_array_equal(runner._kv_cache["conv"], conv)
+
+
+def test_symbolic_config_needs_listed_decode_size(tmp_path):
+    config, model = tmp_path / "config.json", tmp_path / "transformer.vmfb"
+    for sizes in ([3, 8], 8, "1,8"):
+        config.write_text(json.dumps({"batch_prefill_sizes": sizes}))
+        with pytest.raises(ValueError, match="including 1"):
+            batch_prefill_sizes(model)
+    config.write_text(json.dumps({"batch_prefill_sizes": None}))
+    assert batch_prefill_sizes(model) == ()
+
+
+def test_symbolic_decoder_ignores_leftover_companion(tmp_path):
+    model, companion = tmp_path / "transformer.vmfb", tmp_path / "transformer_prefill.vmfb"
+    companion.touch()
+    assert Gemma3Static._find_prefill_model(model, companion.name) == companion
+    (tmp_path / "config.json").write_text(json.dumps({"batch_prefill_sizes": [1, 8]}))
+    assert Gemma3Static._find_prefill_model(model, companion.name) is None

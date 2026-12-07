@@ -26,6 +26,7 @@ from ...inference.transformers import (
     DecoderOnlyConfig,
     DynamicDecoderOnlyRunner,
     StaticDecoderOnlyRunner,
+    batch_prefill_sizes,
     find_single_data_file,
 )
 
@@ -340,7 +341,9 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         model_path: str | os.PathLike,
         prefill_pattern: str,
     ) -> Path | None:
-        """Locate the batched prefill model exported alongside the transformer."""
+        """Locate the batched prefill model exported alongside a static transformer."""
+        if batch_prefill_sizes(model_path):
+            return None  # a symbolic decoder prefills itself; ignore leftover companions
         return find_single_data_file(model_path, prefill_pattern, "prefill model")
 
     @staticmethod
