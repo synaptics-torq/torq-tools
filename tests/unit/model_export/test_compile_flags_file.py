@@ -229,7 +229,7 @@ def test_get_iree_version_falls_back_to_pip_package(monkeypatch, tmp_path):
 def test_export_onnx_writes_variant_snapshot(tmp_path):
     exporter = _exporter(tmp_path)
     exporter._compile_flags_file = lambda: _flags_file(tmp_path, ["--a"], ["--b"])
-    exporter._batch_prefill = 64
+    exporter._auto_torq_compile_extras = lambda: ["--torq-max-nss-programs-size", me.TORQ_MAX_NSS_PROGRAMS_SIZE]
     exporter.export_onnx(validate=False, cleanup=False)
 
     snapshot = json.loads((exporter.export_dir / COMPILE_FLAGS_FILE).read_text())
@@ -278,6 +278,16 @@ def test_export_torq_applies_model_flags_before_user_flags(tmp_path, monkeypatch
     exporter.export_torq(torq_compile_args=["--user"])
 
     assert calls == [["--a", "--user"]]
+
+
+def test_symbolic_development_compiler_keeps_model_and_component_flags(tmp_path, monkeypatch):
+    exporter = _exporter(tmp_path)
+    path = _flags_file(tmp_path, ["--common"])
+    path.write_text(json.dumps({"2.3.1": {"common": ["--common"], "transformer": ["--component"]}}))
+    exporter._compile_flags_file = lambda: path
+    exporter._symbolic_prefill = True
+    monkeypatch.setattr(me, "get_iree_version", lambda compiler_path=None: "0.dev0+supported")
+    assert exporter._model_compile_flags(component="transformer") == ["--common", "--component"]
 
 
 def test_export_torq_quantized_variant_gets_dynamic_quantize_flags(tmp_path, monkeypatch):

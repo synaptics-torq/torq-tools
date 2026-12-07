@@ -200,10 +200,6 @@ def add_onnx_args(
         )
 
 
-# Default N for --batch-prefill (the LLM lower-TTFT prefill export).
-DEFAULT_BATCH_PREFILL = 64
-
-
 def add_decoder_args(
     parser: argparse.ArgumentParser,
     *,
@@ -237,13 +233,11 @@ def add_decoder_args(
             help="Split the final LM head into lm_head.onnx; the main model is then exported as transformer.onnx and outputs hidden states (default: %(default)s)"
         )
     if batch_prefill:
-        parser.add_argument(
-            "--batch-prefill",
-            type=int,
-            default=DEFAULT_BATCH_PREFILL,
-            metavar="N",
-            help="Also export transformer_prefill.onnx with a fixed N-token prefill (default: %(default)s; pass 0 to disable)"
-        )
+        from ..model_export.prefill import parse_prefill_sizes
+        parser.add_argument("--batch-prefill", action=argparse.BooleanOptionalAction, default=None,
+                            help="Export one symbolic decoder (default: on for compilation, off for ONNX-only)")
+        parser.add_argument("--batch-prefill-sizes", type=parse_prefill_sizes, default=None, metavar="S1,S2,...",
+                            help="Supported token counts; decode size 1 is included (default: probe final projections)")
 
 
 def add_llm_args(

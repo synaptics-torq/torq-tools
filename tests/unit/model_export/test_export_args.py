@@ -20,7 +20,7 @@ def test_split_lm_head_on_and_batch_prefill_default():
     add_decoder_args(parser, model_name="test", split_lm_head=True, batch_prefill=True)
     defaults = parser.parse_args([])
     assert defaults.split_lm_head is True
-    assert defaults.batch_prefill == 64
-    off = parser.parse_args(["--no-split-lm-head", "--batch-prefill", "0"])
+    assert defaults.batch_prefill is None
+    off = parser.parse_args(["--no-split-lm-head", "--no-batch-prefill"])
     assert off.split_lm_head is False
-    assert off.batch_prefill == 0
+    assert off.batch_prefill is False
