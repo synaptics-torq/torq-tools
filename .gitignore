@@ -39,3 +39,4 @@ TODO*
 *.md
 !**/README*.md
 !CONTRIBUTING.md
+!src/torq/**/doc/*.md
