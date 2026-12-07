@@ -2,7 +2,11 @@
 #
 # Licensed under the Apache License v2.0 with LLVM Exceptions.
 # See https://www.apache.org/licenses/LICENSE-2.0 WITH LLVM-exception
-"""Recommend batch-prefill sizes from representative projection tiling probes."""
+"""Recommend batch-prefill sizes from representative projection tiling probes.
+
+See ``doc/prefill_sizes.md`` for the probe flow, selection algorithm,
+quantization handling, cache, observed families and limitations.
+"""
 
 import concurrent.futures
 import hashlib
