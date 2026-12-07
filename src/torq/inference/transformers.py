@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Synaptics Incorporated.
 
+import json
 import logging
 import os
 import time
@@ -105,16 +106,24 @@ class DecoderOnlyRunner(ABC):
             cache = self._kv_cache[k]
             ring = k in self._ring_caches
             rows_axis = next((a for a, (n, c) in enumerate(zip(v.shape, cache.shape)) if n < c), None)
-            if rows_axis is None and ring:
-                # A chunk that fills a whole ring has the cache's shape.
-                rows_axis = row_axis
+            if ring:
+                rows_axis = row_axis if row_axis is not None else 1
             if rows_axis is None:
                 self._kv_cache[k] = v
             else:
                 # Read-only KV cache graphs output only the new rows.
                 index = [slice(None)] * cache.ndim
                 length, count = cache.shape[rows_axis], v.shape[rows_axis]
-                offset = start_pos % length if ring else start_pos
+                if ring and count > length and getattr(self, "_batch_prefill_sizes", ()):
+                    # Only the final capacity rows survive a chunk larger than the ring.
+                    source = [slice(None)] * v.ndim
+                    source[rows_axis] = slice(count - length, count)
+                    v = v[tuple(source)]
+                    start_pos_for_cache = start_pos + count - length
+                    count = length
+                else:
+                    start_pos_for_cache = start_pos
+                offset = start_pos_for_cache % length if ring else start_pos
                 if start_pos < 0 or count > length or (offset + count > length and not ring):
                     raise ValueError("KV cache write exceeds capacity")
                 first = min(count, length - offset)
@@ -344,7 +353,12 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
             raise ValueError(f"prefill_size must be positive, got {prefill_size}")
         self._prefill_model = prefill_model
         self._prefill_size = prefill_size
+        self._batch_prefill_sizes = batch_prefill_sizes(model.model_path)
+        if self._batch_prefill_sizes and prefill_model is not None:
+            raise ValueError("one-function batch prefill cannot use a companion prefill model")
         self._hidden_states_name = hidden_states_name
+        # The KV cache length; `_run` lowers `_max_gen_tokens` per call.
+        self._context_len = max_gen_tokens
         super().__init__(
             model,
             config,
@@ -383,7 +397,8 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         model: InferenceRunner,
         tokens: list[int],
         curr_seq_len: int,
-    ) -> tuple[int, list[np.ndarray]]:
+        sample: bool = True,
+    ) -> tuple[int | None, list[np.ndarray]]:
         token_ids = np.asarray(tokens, dtype=np.int64)
         if isinstance(self._token_embeddings, np.ndarray):
             inputs = {
@@ -399,6 +414,8 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
             **self._kv_cache,
         })
         logits, *cache = model.infer(inputs)
+        if not sample:
+            return None, cache
         if self._lm_head is not None:
             # With a split LM head the first output is the hidden state, not
             # logits; run it through the standalone head to get the logits.
@@ -414,9 +431,23 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         return next_token, cache
 
     def _llm_step(self, token: int, curr_seq_len: int) -> tuple[int, list[np.ndarray]]:
+        if self._batch_prefill_sizes and (curr_seq_len < 0 or (self._context_len is not None and curr_seq_len >= self._context_len)):
+            raise ValueError("decode exceeds the decoder context capacity")
         return self._llm_tokens_step(self._model, [token], curr_seq_len)
 
     def _prefill_prompt(self, prompt_tokens: list[int], start_seq_len: int = 0) -> tuple[int, int]:
+        if self._batch_prefill_sizes:
+            if start_seq_len < 0 or (self._context_len is not None and start_seq_len + len(prompt_tokens) > self._context_len):
+                raise ValueError("prompt exceeds the decoder context capacity")
+            position, consumed, next_token = start_seq_len, 0, None
+            while consumed < len(prompt_tokens):
+                size = max(s for s in self._batch_prefill_sizes if s <= len(prompt_tokens) - consumed)
+                next_token, cache = self._llm_tokens_step(self._model, prompt_tokens[consumed:consumed + size], position,
+                                                          sample=consumed + size == len(prompt_tokens))
+                self._update_cache(cache, position)
+                consumed += size
+                position += size
+            return next_token, position
         if self._prefill_model is None or self._prefill_size is None:
             return super()._prefill_prompt(prompt_tokens, start_seq_len)
 
@@ -764,6 +795,18 @@ class StaticEncoderDecoderRunner(EncoderDecoderRunner):
 
         self._infer_times.append(time.time() - st)
         return np.array([tokens])
+
+
+def batch_prefill_sizes(model_path: str | os.PathLike) -> tuple[int, ...]:
+    """The chunk sizes a symbolic decoder was compiled for, from its config.json; () if static."""
+    config_path = Path(model_path).parent / "config.json"
+    sizes = json.loads(config_path.read_text()).get("batch_prefill_sizes") if config_path.exists() else None
+    if not sizes:
+        return ()
+    if not isinstance(sizes, list) or 1 not in sizes:
+        raise ValueError(f"{config_path}: batch_prefill_sizes must list the compiled sizes, including 1")
+    from ..model_export.prefill import canonical_sizes
+    return canonical_sizes(sizes)
 
 
 def find_single_data_file(
