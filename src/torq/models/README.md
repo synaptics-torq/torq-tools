@@ -20,11 +20,12 @@ A normal run loads or exports source ONNX, makes the model static, applies graph
 | `--hf-repo`, `--hf-repo-subdir` | Override the source repository and optional subdirectory |
 | `--onnx-source-dir DIR` | Use local source ONNX and skip downloading; include configuration, tokenizer metadata and chat templates required by the model |
 | `--models-dir DIR` | Source and export base directory (default: `models`); see model guides for path conventions |
-| `--extract-embeddings` / `--no-extract-embeddings` | Move the embedding table to host-side `token_embeddings.npy`; enabled by default where offered |
+| `--extract-embeddings` / `--no-extract-embeddings` | Move the embedding table to host-side `token_embeddings.npy`; enabled by default for Gemma, Liquid and Qwen; SmolLM2 offers it disabled by default |
 | `--trim-vocab` | Keep selected token groups and safety tokens; emit `token_id_lut.npy` |
 | `--trim-vocab-groups` | Groups to keep: `latin`, `punct`, `digits`, `digits-non-latin`, `other` (default: `latin punct digits`) |
 | `--split-lm-head` / `--no-split-lm-head` | Write `transformer.onnx` (hidden states) and `lm_head.onnx` (hidden states → logits) separately; enabled by default where offered |
-| `--batch-prefill N` | Also emit fixed-shape `transformer_prefill.onnx` (default: 64, `0` disables); requires a split LM head |
+| `--batch-prefill` / `--no-batch-prefill` | Enable one symbolic decoder, or retain static decode; compile runs default to automatic size probing |
+| `--batch-prefill-sizes 1,N,…` | Explicit supported chunk sizes; also enables symbolic ONNX-only export |
 | `--dynamic-models` | Export dynamic CPU models; disable static-only options such as split LM head and batched prefill when required |
 | `--weight-quantization {int4,int8,none}` | Block-size-32 DequantizeLinear MatMul weight quantization; Qwen and Gemma default to INT4 |
 | `--gptq` / `--no-gptq` | Use hosted GPTQ INT4 weights for a supported default source, or round-to-nearest weights |
@@ -74,15 +75,33 @@ Model guides show the exact directory trees. Topology selectors such as vocabula
 
 The shared exporter puts `.vmfb` and imported `.mlir` files in that variant's `compiled/` directory. The `.mlir` files are diagnostic artifacts and are unnecessary on the board. Qwen uses its own Torq output layout, shown in its guide.
 
-Configuration, tokenizer files, chat templates, embeddings and vocabulary tables accompany the variants. When compiler flags include `--torq-convert-dtypes` and `--torq-convert-io-dtype`, `compiled/` receives runtime-dtype tables (bf16 embeddings and int32 token IDs); variant-root tables retain the host ONNX dtype. Ship the tables beside the VMFB that consumes them.
+Configuration, tokenizer files, chat templates, embeddings and vocabulary tables accompany the variants. When compiler flags include `--torq-convert-io-dtype`, `compiled/` receives runtime-dtype tables (bf16 embeddings and int32 token IDs); variant-root tables retain the host ONNX dtype. Ship the tables beside the VMFB that consumes them.
 
 ## Batched prefill
 
-Gemma and Liquid can emit a fixed-N-token prefill companion alongside the single-token decoder. It accepts `[1, N]` token IDs or `[1, N, hidden]` embeddings and a `[1, 1]` start position, updates N cache rows and returns the final position's output. Decode and prefill share cache state. The runner loads a neighboring prefill model automatically, processes full prompt chunks through it, and uses the decode model for the remainder and generation. For VMFB runners that lack shape metadata, supply `prefill_size=` explicitly. Validation compares chunked inference with the unedited dynamic source.
+LFM2.5, Gemma 3 (including FunctionGemma), Qwen, SmolLM2 and the LFM2-VL text decoder can export one decoder with symbolic token count `sequence_length`. Batch remains 1; position inputs and state capacities stay static. One compiled function supports decode (`S=1`) and the selected prompt chunk sizes. Split LM heads and vision components keep their own static entry points.
 
-Above 256 tokens of context (`--max-gen-tokens`), torq-compiler releases before 3.0.0 miscompile the prefill model's chunked attention, and the export warns when it compiles with one. Prefill prompts one token at a time with these compilers, for example by disabling the prefill model with `--batch-prefill 0`.
+Compile runs enable automatic size selection by default for converted decoders. The DMA projection probe runs on the final quantized/converted graph; it needs a supported compiler. ONNX validation runs before the probe, so it prefills the symbolic decoder with chunk sizes 1, 3 and 8 instead; the graph is the same for every size. Explicit sizes are distinct positive integers; decode size 1 is added automatically:
 
-The Gemma prefill model shares the separate LM head. Liquid's prefill stays fused and returns logits directly; its short-conv caches are updated along with attention caches.
+```sh
+torq-export-model liquid -s 230m --extract-embeddings --split-lm-head --batch-prefill-sizes 1,32,64
+```
+
+ONNX-only exports default to static decode. To save a symbolic ONNX without compiling, provide explicit sizes:
+
+```sh
+torq-export-model liquid -s 230m --extract-embeddings --split-lm-head --batch-prefill-sizes 1,8 --skip-torq
+```
+
+Use `--no-batch-prefill` for the ordinary static decode pipeline. The former integer `--batch-prefill N` syntax is replaced by `--batch-prefill-sizes`. `--batch-prefill` and `--no-batch-prefill` are boolean switches. Transformer partitioning through Qwen's `--split-model` is incompatible with the one-decoder contract; optional `--split-lm-head` remains supported.
+
+The compiler must advertise `--torq-batch-sizes` in `torq-compile --help`. Otherwise the default falls back to static decode with a warning, and an explicit `--batch-prefill` or `--batch-prefill-sizes` fails. Use a compiler/runtime build supporting dynamic signatures (`None` in runtime tensor shapes) and shared weight tiles. The exporter passes `--torq-batch-sizes=1,...` only to the decoder. Its current symbolic path also disables IREE binding fusion with `--iree-scheduling-optimize-bindings=false`: binding fusion corrupts dynamic state outputs in the supported development compiler. Explicit conflicting size flags or binding-fusion overrides fail rather than producing inconsistent artifacts.
+
+Development compiler wheels use timestamp versions such as `0.dev0+...`. For symbolic exports these use the latest model flag entry with a warning, followed by component flags and user overrides. This keeps the required model flags available while the feature compiler is built from its development branch.
+
+Symbolic decoders omit the model's NSS program-space setting, which was sized for unbatched graphs, and use the compiler default. An explicit `--compile-flags --torq-max-nss-programs-size=...` keeps the requested budget; set it if compilation reports insufficient NSS program space.
+
+The compiler stores `torq.batch_sizes`, including 1, in each ABI entry point's VMFB reflection. Stage the VMFB alongside the model's `config.json` and runtime tables. The runner uses the same decoder function for every call, takes the largest supported chunk that fits the remaining prompt, advances position and updates every state, then decodes one token at a time. Calls with unsupported sizes fail in the compiled function. One `main` entry point handles prefill and decode, with the context bound enforced for both.
 
 ## Read-only KV cache
 
@@ -100,8 +119,6 @@ The exporters reject BF16 source ONNX, and Moonshine and Moonshine Streaming hav
 
 Quantization can also be a **separate step** applied to the fp32 static ONNX, using the `torq-quantize-model` tool from the `torq-compiler` dependency (`torq.lab.quantization.onnx`; see the torq-compiler user manual for the full flag reference). It quantizes MatMul weights to int8 or int4 and can emit a DequantizeLinear (DQL) model or bake the quantization error into fp32 weights.
 
-This section needs torq-compiler 3.0.0 or later. With the pinned 2.3.0, `--dequantize-weights` writes a bf16 model, and a quantization config leaves a layer unquantized with `{"bits": 16}` (bf16 weights) instead of `null`.
-
 ### 1. Export the fp32 static ONNX (quantization input)
 
 Skip compilation to keep the fp32 static graph and the host tables used by sensitivity analysis. For example, with Gemma:
@@ -117,7 +134,7 @@ torq-export-model gemma3 \
 
 ### 2. Quantize
 
-Quantize each model of the export directory (`transformer.onnx`, `transformer_prefill.onnx`, `lm_head.onnx`) the same way:
+Quantize each model of the export directory (`transformer.onnx`, `lm_head.onnx`) the same way:
 
 ```sh
 # int8 (ORT-matching asymmetric uint8, block_size 32) as a DQL model
@@ -164,7 +181,7 @@ python -m torq.utils.compile transformer_mixed_dequantized.onnx -o transformer.v
 
 In a torq-compiler-only environment (no torq-tools), invoke `torq-compile` with each flag from `compile_flags.json` in the export dir.
 
-When the saved flags include `--torq-convert-dtypes` and `--torq-convert-io-dtype`, a standalone compile also needs matching runtime tables (see [runtime assets](#output-variants-and-runtime-assets)). It does not stage them as the export pipeline does. To convert tables manually:
+When the saved flags include `--torq-convert-io-dtype`, a standalone compile also needs matching runtime tables (see [runtime assets](#output-variants-and-runtime-assets)). It does not stage them as the export pipeline does. To convert tables manually:
 
 ```sh
 python -c "import numpy as np, ml_dtypes; np.save('token_embeddings.npy', np.load('token_embeddings.npy').astype(ml_dtypes.bfloat16)); np.save('token_id_lut.npy', np.load('token_id_lut.npy').astype(np.int32))"

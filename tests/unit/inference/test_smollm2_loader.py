@@ -226,3 +226,20 @@ def test_infer_smollm2_forwards_size_and_local_assets(tmp_path, monkeypatch):
     assert built["repo_id"] == "HuggingFaceTB/SmolLM2-360M"
     assert built["config_path"] == str(cfg)
     assert built["tokenizer_path"] == str(tok)
+
+
+@pytest.mark.parametrize("extension", ["onnx", "vmfb"])
+def test_split_head_is_discovered_next_to_transformer(tmp_path, monkeypatch, extension):
+    import torq.models.smollm2._inference as si
+
+    cfg, tok = _write_assets(tmp_path)
+    model = tmp_path / f"transformer.{extension}"
+    head = tmp_path / f"lm_head.{extension}"
+    model.touch()
+    head.touch()
+    monkeypatch.setattr(si, "ORTInferenceRunner", lambda path, **kwargs: _FakeModel(path))
+    monkeypatch.setattr(si, "VMFBInferenceRunner", lambda path, **kwargs: _FakeModel(path))
+    monkeypatch.setattr(si, "_load_tokenizer", lambda path: _FakeTokenizer())
+    loader = getattr(SmolLM2Static, f"from_{extension}")
+    runner = loader(model, max_gen_tokens=8, config_path=cfg, tokenizer_path=tok)
+    assert runner._lm_head.model_path == head

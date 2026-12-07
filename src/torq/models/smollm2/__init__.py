@@ -22,7 +22,10 @@ def add_smollm2_export_args(parser: argparse.ArgumentParser):
         default_model_size=DEFAULT_MODEL_SIZE,
         max_gen_tokens=DEFAULT_GEN_TOKENS,
         instruct=True,
+        batch_prefill=True,
     )
+    parser.add_argument("--split-lm-head", action=argparse.BooleanOptionalAction, default=False,
+                        help="Split the final LM head into lm_head.onnx; the main model is then exported as transformer.onnx and outputs hidden states (default: %(default)s)")
     add_onnx_args(
         parser,
         allow_no_opt=False,
