@@ -40,9 +40,15 @@ PART_LAYER_RANGES = {
 }
 
 
-def build_image_decoder(dynamic_decoder, replace_conv1d, propagate_shapes):
+def build_image_decoder(dynamic_decoder, replace_conv1d, propagate_shapes, start_positions):
     """Build the static cache-only image decoder from the custom-op-replaced
     *dynamic* decoder.
+
+    ``start_positions`` names the attention ``seqlen_k`` inputs. The replaced
+    attention reads them as the chunk's first position (the decode decoder later
+    wires them to ``position_ids``), so they are pinned to 0: the image starts
+    the sequence. The replaced attention has no causal mask of its own either
+    (the decode decoder gets it with the KV-cache edits), so one is added here.
 
     ``replace_conv1d`` is ``LiquidModelExporter._replace_conv1d_with_matmul``
     (``model -> (model, n)``) and ``propagate_shapes`` is the exporter's
@@ -71,6 +77,12 @@ def build_image_decoder(dynamic_decoder, replace_conv1d, propagate_shapes):
         else:
             keep.append(inp)
     g.inputs = keep
+    tensors = g.tensors()
+    for name in start_positions:
+        start = tensors[name]
+        c = gs.Constant(name + "_image_start", np.zeros((1, 1), start.dtype))
+        for cons in list(start.outputs):
+            cons.inputs = [c if x is start else x for x in cons.inputs]
     g.cleanup().toposort()
 
     # Replace Conv1D->MatMul while the graph is still intact (logits present).
@@ -92,6 +104,12 @@ def build_image_decoder(dynamic_decoder, replace_conv1d, propagate_shapes):
     keep_alive = residual_layer_boundaries(g2, NLAYERS)[-1]
     if keep_alive is not None and keep_alive not in g2.outputs:
         g2.outputs.append(keep_alive)
+    # Scores are [..., S_IMAGE, S_IMAGE] (empty past): block the future rows.
+    causal = gs.Constant("image_causal_bias", np.triu(np.full((S_IMAGE, S_IMAGE), -1e9, np.float32), 1))
+    for softmax in [n for n in g2.nodes if n.op == "Softmax" and n.name.endswith("/self_attn/Softmax")]:
+        masked = gs.Variable(softmax.name + "_causal", dtype=np.float32)
+        g2.nodes.append(gs.Node("Add", softmax.name + "_causal", inputs=[softmax.inputs[0], causal], outputs=[masked]))
+        softmax.inputs[0] = masked
     g2.cleanup().toposort()
     m = onnx.shape_inference.infer_shapes(gs.export_onnx(g2))
     m.ir_version = 10

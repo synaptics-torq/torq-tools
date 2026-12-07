@@ -21,10 +21,10 @@ torq-export-model qwen -s qwen2.5-0.5b-instruct
 The command does these steps:
 
 1. It exports the Hugging Face model to ONNX with optimum.
-2. It makes a static single-token decoder with a 256-slot KV cache.
+2. It makes a static decoder with a 256-slot KV cache. Compile runs give it a symbolic token count for batched prefill; `--no-batch-prefill` keeps a single-token decoder.
 3. It moves the token embeddings to the host (`token_embeddings.npy`), trims the output vocabulary to Latin text, punctuation and digits (`token_id_lut.npy`) and writes the LM head as a separate model.
 4. It uses read-only KV caches and outputs only the new token's cache rows (see [Read-only KV cache](../README.md#read-only-kv-cache)).
-5. It quantizes all MatMul weights of the transformer and the LM head to INT4 `DequantizeLinear` (block size 32, bf16 scales). The INT4 weights come from GPTQ, downloaded from the `gptq/` folder of the Torq model repository.
+5. It quantizes all MatMul weights of the transformer and the LM head to INT4 `DequantizeLinear` (block size 32). The separate quantized ONNX stage retains FP32 activations and FP32 scales rounded to bf16 values; it can run before optional dtype conversion. The INT4 weights come from GPTQ, downloaded from the `gptq/` folder of the Torq model repository.
 6. It converts the model to bf16 and int32 and compiles `transformer.vmfb` and `lm_head.vmfb.trim` with the flags in [`compile_flags.json`](compile_flags.json).
 
 The Torq model repositories are private. See [authentication and compiler setup](../README.md#setup-and-pipeline); Qwen requires torq-compiler 2.3.0 or newer, including its GPTQ weight loader.
@@ -87,6 +87,8 @@ LM head: separate
 ```
 
 The split runtime is intended for memory-constrained Torq targets.
+
+Symbolic [batched prefill](../README.md#batched-prefill) uses an unpartitioned decoder with optional split LM head. The default falls back to static decode with a warning under `--split-model`; an explicit batch-prefill request rejects that combination.
 
 The `--split-vmfb-dir` inference option expects a self-contained directory containing the split VMFBs and required runtime assets.
 

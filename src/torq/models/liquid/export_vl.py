@@ -54,7 +54,6 @@ from ...model_export.onnx import (
 # Component keys — match the source ONNX filenames so the base exporter writes
 # ``<comp>.onnx`` back out under the same names.
 DECODER = "decoder_model_merged"
-DECODER_PREFILL = "decoder_model_merged_prefill"
 VISION = "vision_encoder"
 EMBED_FILE = "embed_tokens.onnx"
 
@@ -91,7 +90,8 @@ class LiquidVLModelExporter(LiquidModelExporter):
         self,
         *,
         max_gen_tokens: int = 256,
-        batch_prefill: int | None = None,
+        batch_prefill: bool = False,
+        batch_prefill_sizes: tuple[int, ...] | None = None,
         models_dir: str | os.PathLike = "models",
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
@@ -120,18 +120,6 @@ class LiquidVLModelExporter(LiquidModelExporter):
         self._split_lm_head = edit_args.get("split_lm_head", False)
         if self._split_lm_head and not static_models:
             raise ValueError("`--split-lm-head` is currently supported only for static LFM exports")
-        if batch_prefill is not None:
-            if batch_prefill < 1:
-                raise ValueError(f"`--batch-prefill` must be positive, got {batch_prefill}")
-            if batch_prefill > max_gen_tokens:
-                raise ValueError(
-                    f"`--batch-prefill` ({batch_prefill}) cannot exceed `--max-gen-tokens` ({max_gen_tokens})"
-                )
-            if not self._split_lm_head:
-                raise ValueError("`--batch-prefill` requires `--split-lm-head`")
-            if not static_models:
-                raise ValueError("`--batch-prefill` is currently supported only for static LFM exports")
-        self._batch_prefill = batch_prefill
         self._onnx_source_dir = onnx_source_dir
         self._model_size = "450m-vl"
         self._hf_repo = HF_REPO_VL
@@ -178,6 +166,8 @@ class LiquidVLModelExporter(LiquidModelExporter):
             dynamic_quantize=dynamic_quantize,
             convert_dtypes=convert_dtypes,
             split_weights=split_weights,
+            batch_prefill=batch_prefill,
+            batch_prefill_sizes=batch_prefill_sizes,
             opt_configs={},  # LFM2 custom ops break the ORT bert optimizer
         )
 
@@ -326,7 +316,6 @@ class LiquidVLModelExporter(LiquidModelExporter):
             # transformer.onnx (not the fused decoder_model_merged.onnx).
             filenames = {
                 DECODER: "transformer.onnx",
-                DECODER_PREFILL: "transformer_prefill.onnx",
             }
             if component in filenames:
                 return self._export_dir / filenames[component]
@@ -385,7 +374,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
         replacement, exactly as LiquidModelExporter._load_onnx does for the
         single 350m model — but rename ``inputs_embeds`` to ``token_embedding``
         so the existing LiquidStatic runner / chip demo feed it unchanged."""
-        return self._convert_decoder(chunk_len=1, component=DECODER)
+        return self._convert_decoder(chunk_len=self._prefill_chunk_len, component=DECODER)
 
     def _convert_decoder(self, chunk_len: int = 1, component: str = DECODER) -> onnx.ModelProto:
         """Convert the VL decoder source ONNX (custom ops -> standard ONNX).
@@ -464,7 +453,8 @@ class LiquidVLModelExporter(LiquidModelExporter):
                 "(shape-prop) iter %d: folded %d node(s), normalized %d slice op(s)",
                 it, n_folded, n_slice,
             )
-            del model.graph.value_info[:]
+            if not self._symbolic_prefill:
+                del model.graph.value_info[:]
             try:
                 model = onnx.shape_inference.infer_shapes(
                     model, check_type=False, strict_mode=False, data_prop=True
@@ -506,27 +496,15 @@ class LiquidVLModelExporter(LiquidModelExporter):
         # The image-prefill decoder is built from the custom-op-replaced *dynamic*
         # decoder (different static shape: [1,64,1024], empty past), so capture a
         # copy before it is static-ized (and before later export steps can mutate
-        # the shared proto) for single-token decode.
+        # the shared proto). It needs the any-row attention whatever the decode
+        # mode: the single-token one cannot take 64 rows.
         if self._image_decoder_parts:
             import copy
-            self._dynamic_decoder = copy.deepcopy(self._components[DECODER])
-        self._components[DECODER] = self._make_model_static(self._components[DECODER])
-        if self._batch_prefill is not None:
-            self._logger.info(
-                "(%s) Making graph static with %d tokens...",
-                DECODER_PREFILL, self._batch_prefill,
+            dynamic = self._components[DECODER] if self._symbolic_prefill else self.check_model(
+                self._convert_decoder(chunk_len=None), skip_data_prop=True
             )
-            prefill_model = self._convert_decoder(
-                chunk_len=self._batch_prefill, component=DECODER_PREFILL
-            )
-            self._components[DECODER_PREFILL] = self.check_model(
-                prefill_model, skip_data_prop=True
-            )
-            self._components[DECODER_PREFILL] = self._make_model_static(
-                self._components[DECODER_PREFILL],
-                component=DECODER_PREFILL,
-                chunk_len=self._batch_prefill,
-            )
+            self._dynamic_decoder = copy.deepcopy(dynamic)
+        self._components[DECODER] = self._make_model_static(self._components[DECODER], chunk_len=self._prefill_chunk_len)
 
     def _allows_dynamic_shapes(self, component: str) -> bool:
         """The SigLIP tower keeps its dynamic ``num_patches`` / ``spatial_shapes``.
@@ -547,7 +525,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
         return component == VISION and not self._compile_vision
 
     def apply_post_static_patches(self, model_path: str | os.PathLike, component: str):
-        if component not in (DECODER, DECODER_PREFILL):
+        if component != DECODER:
             return
         self._patch_static_model(model_path, component)
         if self._split_lm_head:
@@ -650,6 +628,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
             self._dynamic_decoder,
             LiquidModelExporter._replace_conv1d_with_matmul,
             self._propagate_static_shapes,
+            self._gqa_seqlen_inputs,
         )
         for label, part in split_image_decoder(full, n):
             name = f"decoder_image_{n}part_{label}"
@@ -875,7 +854,7 @@ def export_liquid_vl_from_args(args: argparse.Namespace):
     configure_logging(args.logging)
     exporter = LiquidVLModelExporter(
         max_gen_tokens=args.max_gen_tokens,
-        batch_prefill=args.batch_prefill or None,
+        batch_prefill=None,
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
@@ -890,6 +869,8 @@ def export_liquid_vl_from_args(args: argparse.Namespace):
         vision_res=args.vision_res,
         image_decoder_parts=args.image_decoder_parts,
     )
+    from ...model_export.prefill import configure_batch_prefill
+    configure_batch_prefill(exporter, args)
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))

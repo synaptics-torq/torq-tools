@@ -50,7 +50,7 @@ cd torq-tools-dev
 torq-export-model liquid --models-dir models
 ```
 
-The command produces the static split-lm-head ONNX set (embedding extraction and a 64-token batched prefill on) and then compiles it to a vmfb under `export/split_lm_head/fp32/static/compiled/`. Pass `--convert-dtypes` to compile the converted bf16 variant instead (the VMFB is dtype-converted by the compiler either way). Pass `--skip-torq` to stop at the ONNX.
+The command produces the static split-lm-head ONNX set (embedding extraction on, one decoder with a symbolic token count whose prefill sizes are probed at compile time) and then compiles it to a vmfb under `export/split_lm_head/fp32/static/compiled/`. Pass `--convert-dtypes` to compile the converted bf16 variant instead (the VMFB is dtype-converted by the compiler either way). Pass `--skip-torq` to stop at the ONNX.
 
 Model-specific flags:
 
@@ -74,7 +74,6 @@ models/liquid-2p5-350m/
     │   ├── model.onnx                (~1.4 GB; unified export only)
     │   ├── transformer.onnx          (~1.4 GB; split export body with last_hidden_states output)
     │   ├── lm_head.onnx              (split export, on by default; ~268 MB fp32)
-    │   ├── transformer_prefill.onnx  (default: 64-token prefill; --batch-prefill 0 disables; stays fused)
     │   ├── token_embeddings.npy      (~128 MB, fp32; for host inference)
     │   ├── config.json
     │   ├── tokenizer.json
@@ -95,4 +94,4 @@ The export command already compiles the selected variant. See [compiler setup an
 
 ## 3. Batched prefill
 
-See the [batched prefill guide](../README.md#batched-prefill). Liquid keeps the prefill LM head fused and handles short-conv state alongside the attention caches.
+See the [batched prefill guide](../README.md#batched-prefill). With `--split-lm-head`, the decoder outputs only the last row's hidden state for the split LM head. Short-conv state is handled alongside the attention caches.

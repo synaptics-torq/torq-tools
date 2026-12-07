@@ -64,8 +64,7 @@ The conversion command above writes to `models/liquid-2p5-450M-VL/export/split_l
 | Artifact | Produced by |
 |---|---|
 | `transformer.vmfb`, `lm_head.vmfb` | Default split decoder |
-| `transformer_prefill.vmfb` | Batched text prefill, enabled by default; `--batch-prefill 0` disables it |
-| `decoder_model_merged.vmfb` | `--no-split-lm-head --batch-prefill 0` |
+| `decoder_model_merged.vmfb` | `--no-split-lm-head` |
 | `vision_encoder_128.vmfb` or `vision_encoder_256.vmfb` | `--vision-res 128` or `--vision-res 256` |
 | `decoder_image_2part_A.vmfb`, `decoder_image_2part_B.vmfb` | `--image-decoder-parts`; 3- and 5-part exports use the corresponding part count and labels |
 | `token_embeddings.npy`, configuration and tokenizer files | Staged alongside compiled models |

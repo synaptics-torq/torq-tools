@@ -36,6 +36,9 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
         static_models: bool = True,
         *,
         max_gen_tokens: int = 64,
+        batch_prefill: bool = False,
+        batch_prefill_sizes: tuple[int, ...] | None = None,
+        split_lm_head: bool = False,
         models_dir: str | os.PathLike = "models",
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
@@ -43,6 +46,9 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
         convert_dtypes: bool = False,
         split_weights: bool = False,
     ):
+        self._split_lm_head = split_lm_head
+        if split_lm_head and not static_models:
+            raise ValueError("split LM head requires decoder conversion")
         self._instruct_model = instruct_model
         self._extract_embeddings = extract_embeddings
         self._max_gen_tokens = max_gen_tokens
@@ -66,6 +72,8 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             dynamic_quantize=dynamic_quantize,
             convert_dtypes=convert_dtypes,
             split_weights=split_weights,
+            batch_prefill=batch_prefill,
+            batch_prefill_sizes=batch_prefill_sizes,
             opt_configs={"model": ORTOptimizerConfig(
                 num_heads=self._config.num_attention_heads,
                 hidden_size=self._config.hidden_size
@@ -94,6 +102,11 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
         torq_dir = variant_dir / "compiled"
         return onnx_dir, export_dir, quantize_dir, convert_dir, torq_dir
 
+    def _export_path_for_component(self, component):
+        if component == "model" and self._split_lm_head:
+            return self._export_dir / "transformer.onnx"
+        return super()._export_path_for_component(component)
+
     def _load_onnx(self) -> dict[str, onnx.ModelProto]:
         model_path = self._onnx_dir /  "model.onnx"
         if not model_path.exists():
@@ -112,12 +125,13 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
     def graph_edit_blocks(self) -> dict[str, list[EditSpec]]:
         make_static = [EditSpec("RemoveIsNaN")]
         make_static_kv = [
-            EditSpec("ReplaceDynamicKVCache", (ctx("cur_len"), ctx("max_tokens"))),
-            EditSpec("MaskFutureAttentionScores", (ctx("cur_len"), ctx("max_tokens"), ctx("export_dtype"))),
+            EditSpec("ReplaceDynamicKVCache", (ctx("cur_len"), ctx("max_tokens"), self._prefill_chunk_len)),
+            EditSpec("MaskFutureAttentionScores", (ctx("cur_len"), ctx("max_tokens"), ctx("export_dtype"), self._prefill_chunk_len)),
             EditSpec("AddCurrLenInput", (ctx("cur_len"),)),
-            EditSpec("ConvertToStaticIndex"),
+            EditSpec("ConvertToStaticIndex", (self._prefill_chunk_len,)),
         ]
         patch = [
+            *([EditSpec("ResolveAttentionReshape")] if self._symbolic_prefill else []),
             EditSpec("PrecomputeRotaryTables", (self._max_gen_tokens,)),
             EditSpec("EliminateTranspose"),
             EditSpec("CollapseReshapeChain"),
@@ -126,18 +140,24 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
                 self._config.num_attention_heads,
                 self._config.num_key_value_heads,
                 self._config.hidden_size // self._config.num_attention_heads,
+                self._prefill_chunk_len,
             )),
+            # GroupQueryHeads restores the head count the head merge needs.
+            *([EditSpec("ResolveAttentionReshape")] if self._symbolic_prefill else []),
         ]
         if self._extract_embeddings:
             patch.append(EditSpec(
                 "ExtractConstantLUT",
                 ((self._vocab_size, self._hidden_size), ctx("embeddings_path"), "token_embedding"),
             ))
-        return {
+        blocks = {
             "model.static": make_static,
             "model.static (KV cache)": make_static_kv,
             "model.patch": patch,
         }
+        if self._split_lm_head:
+            blocks["model.patch (LM head)"] = [EditSpec("TakeLastToken"), EditSpec("SplitLMHead", (ctx("head_path"),))]
+        return blocks
 
     def _make_model_static(
         self, model: onnx.ModelProto
@@ -168,7 +188,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             self._onnx_export_dtype,
             **self._editor_dump_kwargs(self._export_path_for_component("model")),
         )
-        editor.fix_io(self._max_gen_tokens)
+        editor.fix_io(self._max_gen_tokens, chunk_len=self._prefill_chunk_len)
 
         blocks = self.graph_edit_blocks()
         # Remove isNaN ops
@@ -228,8 +248,13 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             self._config.num_attention_heads,
             self._config.num_key_value_heads,
             self._config.hidden_size // self._config.num_attention_heads,
+            self._prefill_chunk_len,
         )
 
+        if self._split_lm_head:
+            head_path = Path(model_path).parent / "lm_head.onnx"
+            editor.apply_specs(self.graph_edit_blocks()["model.patch (LM head)"], self._harness, {"head_path": head_path})
+            self._export_paths["lm_head"] = head_path
         new_model = editor.to_onnx(override_ir=model.ir_version)
         self._save_component_model(new_model, model_path)
 
@@ -258,6 +283,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             instruct_model=self._instruct_model,
             repo_id=self._hf_repo,
             n_iters=n_iters,
+            lm_head_path=self._export_paths.get("lm_head"),
         )
 
     def convert_models(
@@ -281,6 +307,7 @@ def export_smollm2_from_args(args: argparse.Namespace):
         args.extract_embeddings,
         not args.dynamic_models,
         max_gen_tokens=args.max_gen_tokens,
+        split_lm_head=args.split_lm_head,
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
@@ -288,6 +315,8 @@ def export_smollm2_from_args(args: argparse.Namespace):
         convert_dtypes=args.convert_dtypes,
         split_weights=args.split_weights,
     )
+    from ...model_export.prefill import configure_batch_prefill
+    configure_batch_prefill(exporter, args)
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))

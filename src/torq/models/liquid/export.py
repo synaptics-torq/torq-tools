@@ -50,7 +50,7 @@ from ._inference import LiquidDynamic, LiquidStatic
 from ...graph_edit.harness import EditSpec, GraphEditHarness, ctx, render_graph_edit_plan
 from ...model_export.onnx import OnnxModelExporterBase
 from ...model_export.validation import validate_long_context
-from ...utils.onnx import external_data_cwd
+from ...utils.onnx import external_data_cwd, load_onnx_lazy
 
 
 # HuggingFace repos containing LFM2.5 model + tokenizer
@@ -95,7 +95,8 @@ class LiquidModelExporter(OnnxModelExporterBase):
         static_models: bool = True,
         *,
         max_gen_tokens: int = 256,
-        batch_prefill: int | None = None,
+        batch_prefill: bool = False,
+        batch_prefill_sizes: tuple[int, ...] | None = None,
         model_dtype: str = "fp32",
         models_dir: str | os.PathLike = "models",
         onnx_source_dir: str | os.PathLike | None = None,
@@ -129,21 +130,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
         self._split_lm_head = edit_args.get("split_lm_head", False)
         if self._split_lm_head and not static_models:
             raise ValueError("`--split-lm-head` is currently supported only for static LFM exports")
-        if batch_prefill is not None:
-            if batch_prefill < 1:
-                raise ValueError(f"`--batch-prefill` must be positive, got {batch_prefill}")
-            if batch_prefill > max_gen_tokens:
-                raise ValueError(
-                    f"`--batch-prefill` ({batch_prefill}) cannot exceed `--max-gen-tokens` ({max_gen_tokens})"
-                )
-            if not self._split_lm_head:
-                raise ValueError(
-                    "`--batch-prefill` requires `--split-lm-head` "
-                    "(disable the prefill export with `--batch-prefill 0`)"
-                )
-            if not static_models:
-                raise ValueError("`--batch-prefill` is currently supported only for static LFM exports")
-        self._batch_prefill = batch_prefill
 
         # Read config so we know architecture params; do this directly from
         # the source dir if a config.json is present, otherwise from HF.
@@ -182,6 +168,8 @@ class LiquidModelExporter(OnnxModelExporterBase):
             dynamic_quantize=dynamic_quantize,
             convert_dtypes=convert_dtypes,
             split_weights=split_weights,
+            batch_prefill=batch_prefill,
+            batch_prefill_sizes=batch_prefill_sizes,
             # LFM2's custom ops break the ORT bert optimizer; skip it.
             opt_configs={},
         )
@@ -253,7 +241,9 @@ class LiquidModelExporter(OnnxModelExporterBase):
         )
 
     def _load_onnx(self) -> dict[str, onnx.ModelProto]:
-        model = self._convert_source_model(chunk_len=1, component="model")
+        model = self._convert_source_model(chunk_len=self._prefill_chunk_len, component="model")
+        if self._symbolic_prefill:
+            return {"model": model}
 
         # Save the converted dynamic ONNX as a single self-contained file
         # (weights inline, no external .onnx_data) so it can be opened in
@@ -283,7 +273,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
         if getattr(self, "_split_lm_head", False):
             filenames = {
                 "model": "transformer.onnx",
-                "model_prefill": "transformer_prefill.onnx",
             }
             if component in filenames:
                 return self._export_dir / filenames[component]
@@ -431,7 +420,8 @@ class LiquidModelExporter(OnnxModelExporterBase):
         # norm replacement) invalidate them.  Use lenient shape inference
         # because rewires (num_logits_to_keep fold, RoPE rewiring) can leave
         # rank mismatches that strict checking refuses to overwrite.
-        del model.graph.value_info[:]
+        if not self._symbolic_prefill:
+            del model.graph.value_info[:]
         try:
             model = onnx.shape_inference.infer_shapes(
                 model, check_type=False, strict_mode=False, data_prop=not skip_data_prop
@@ -521,13 +511,15 @@ class LiquidModelExporter(OnnxModelExporterBase):
             EditSpec("FoldScalarMatMul"),
         ]
         blocks["model.patch"] = patch
+        if self._symbolic_prefill and self._replace_conv1d:
+            blocks["model.patch (short conv)"] = [EditSpec("DecomposeDepthwiseConv1D", (1,))]
+        if self._symbolic_prefill and self._split_lm_head:
+            blocks["model.patch (LM head)"] = [EditSpec("TakeLastToken"), EditSpec("SplitLMHead", (ctx("head_path"),))]
         if self._extract_embeddings:
             blocks["model.patch (embeddings)"] = [EditSpec(
                 "ExtractConstantLUT",
                 ((self._vocab_size, self._hidden_size), ctx("save_embeddings_path"), "token_embedding"),
             )]
-        if self._batch_prefill is not None:
-            blocks["model.patch (batch prefill)"] = [EditSpec("TakeLastToken")]
         return blocks
 
     def _make_model_static(
@@ -545,6 +537,12 @@ class LiquidModelExporter(OnnxModelExporterBase):
 
         # Fix all dynamic IO dims first.
         editor.fix_io(self._max_gen_tokens, chunk_len=chunk_len)
+        if chunk_len is None:
+            mask = next((inp for inp in editor.graph.inputs if inp.name == "attention_mask"), None)
+            if mask is not None:
+                from ...graph_edit.onnx import rewire_consumers
+                rewire_consumers(list(mask.outputs), mask, gs.Constant("static_attention_mask", np.ones([1, self._max_gen_tokens], dtype=mask.dtype)))
+                editor.graph.inputs.remove(mask)
 
         # Fold `num_logits_to_keep` -> constant 1 (autoregressive decode).
         editor.fold_num_logits_to_keep(1)
@@ -580,12 +578,19 @@ class LiquidModelExporter(OnnxModelExporterBase):
         for name in self._gqa_seqlen_inputs:
             if (seqlen := tensors.get(name)) is None:
                 continue
+            replacement = cur_len_scalar
+            if seqlen.dtype is not None and seqlen.dtype != cur_len_scalar.dtype:
+                replacement = graph.layer(
+                    name=f"{name}/static_position", op="Cast", inputs=[cur_len_scalar],
+                    attrs={"to": onnx.helper.np_dtype_to_tensor_dtype(np.dtype(seqlen.dtype))},
+                    outputs=[gs.Variable(f"{name}/static_position", dtype=seqlen.dtype, shape=[])],
+                )[0]
             for user in list(seqlen.outputs):
                 if user.op == "Squeeze":
                     output = user.outputs[0]
-                    rewire_consumers(list(output.outputs), output, cur_len_scalar)
+                    rewire_consumers(list(output.outputs), output, replacement)
                 else:
-                    rewire_consumers([user], seqlen, cur_len_scalar)
+                    rewire_consumers([user], seqlen, replacement)
 
         editor.apply_specs(
             self.graph_edit_blocks()["model.static (KV cache)"],
@@ -1047,7 +1052,8 @@ class LiquidModelExporter(OnnxModelExporterBase):
                 "(shape-prop) iter %d: folded %d node(s), normalized %d slice op(s)",
                 it, n_folded, n_slice,
             )
-            del model.graph.value_info[:]
+            if not self._symbolic_prefill:
+                del model.graph.value_info[:]
             try:
                 model = onnx.shape_inference.infer_shapes(
                     model, check_type=False, strict_mode=False, data_prop=True
@@ -1113,7 +1119,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
                 self._num_attention_heads,
                 self._num_key_value_heads,
                 self._head_dim,
-                self._batch_prefill if component.endswith("_prefill") else 1,
+                self._prefill_chunk_len,
             )
 
         editor.reorder_graph_input("position_ids", 1)
@@ -1124,7 +1130,12 @@ class LiquidModelExporter(OnnxModelExporterBase):
         # Replace depthwise Conv1D with a bit-exact batched-MatMul chain; the
         # SL2610's depthwise-conv path asserts out of torq-compile on this
         # kernel.  Disabled by --keep-conv1d.
-        if self._replace_conv1d:
+        if self._replace_conv1d and self._symbolic_prefill:
+            conv_editor = LiquidOnnxGraphEditor.from_onnx(new_model, self._onnx_export_dtype,
+                                                       **self._editor_dump_kwargs(Path(model_path)))
+            conv_editor.apply_specs(self.graph_edit_blocks()["model.patch (short conv)"], self._harness)
+            new_model = conv_editor.to_onnx(override_ir=model.ir_version, strict_mode=False)
+        elif self._replace_conv1d:
             new_model, n_conv = self._replace_conv1d_with_matmul(new_model)
             if n_conv:
                 self._logger.info(
@@ -1143,7 +1154,8 @@ class LiquidModelExporter(OnnxModelExporterBase):
                 "single [H, V] MatMul")
         # Re-run shape inference once more so the folded MatMul has full
         # value_info for downstream consumers / static-shape checks.
-        del new_model.graph.value_info[:]
+        if not self._symbolic_prefill:
+            del new_model.graph.value_info[:]
         try:
             new_model = onnx.shape_inference.infer_shapes(
                 new_model, check_type=False, strict_mode=False, data_prop=True
@@ -1151,47 +1163,14 @@ class LiquidModelExporter(OnnxModelExporterBase):
         except Exception as e:
             self._logger.warning("(lm-head) shape inference after LM-head folding: %s", e)
 
-        if component.endswith("_prefill"):
-            # The prefill model's LM head only needs the final position's
-            # logit; slice its input before the head.  No-op when the head
-            # already emits last-token logits through a num_logits_to_keep slice.
-            new_model = self._take_last_token(new_model, Path(model_path))
-
         self._save_component_model(new_model, model_path)
-
-    def _take_last_token(self, model: onnx.ModelProto, model_path: Path) -> onnx.ModelProto:
-        editor = LiquidOnnxGraphEditor.from_onnx(
-            model,
-            self._onnx_export_dtype,
-            **self._editor_dump_kwargs(model_path),
-        )
-        editor.apply_specs(
-            self.graph_edit_blocks()["model.patch (batch prefill)"], self._harness
-        )
-        return editor.to_onnx(override_ir=model.ir_version, strict_mode=False)
 
     def make_static(self):
         self._logger.info("(model) Making graph static...")
         self._components["model"] = self.check_model(
             self._components["model"], skip_data_prop=True
         )
-        self._components["model"] = self._make_model_static(self._components["model"])
-        if self._batch_prefill is not None:
-            self._logger.info(
-                "(model_prefill) Making graph static with %d tokens...",
-                self._batch_prefill,
-            )
-            prefill_model = self._convert_source_model(
-                chunk_len=self._batch_prefill, component="model_prefill"
-            )
-            self._components["model_prefill"] = self.check_model(
-                prefill_model, skip_data_prop=True
-            )
-            self._components["model_prefill"] = self._make_model_static(
-                self._components["model_prefill"],
-                component="model_prefill",
-                chunk_len=self._batch_prefill,
-            )
+        self._components["model"] = self._make_model_static(self._components["model"], chunk_len=self._prefill_chunk_len)
 
     def apply_post_static_patches(self, model_path: str | os.PathLike, component: str):
         self._patch_static_model(model_path, component)
@@ -1301,8 +1280,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
                 repo_id=self._hf_repo,
                 config_path=cfg_path,
                 tokenizer_path=tok_path,
-                prefill_model_path=self._export_paths.get("model_prefill"),
-                prefill_size=self._batch_prefill,
                 lm_head_path=self._export_paths.get("lm_head"),
             )
         else:
@@ -1432,6 +1409,15 @@ class LiquidModelExporter(OnnxModelExporterBase):
         Structure-based: the lm_head is the node(s)
         producing the vocab-logits graph output, and its non-weight
         activation input is the split boundary."""
+        if self._symbolic_prefill:
+            model_path = Path(model_path)
+            editor = LiquidOnnxGraphEditor.from_onnx(load_onnx_lazy(model_path), self._onnx_export_dtype,
+                                                  **self._editor_dump_kwargs(model_path))
+            head_path = model_path.parent / "lm_head.onnx"
+            editor.apply_specs(self.graph_edit_blocks()["model.patch (LM head)"], self._harness, {"head_path": head_path})
+            self._save_component_model(editor.to_onnx(), model_path)
+            self._export_paths["lm_head"] = head_path
+            return
         import copy
         from onnx import helper
 
@@ -1547,7 +1533,7 @@ def export_liquid_from_args(args: argparse.Namespace):
         args.extract_embeddings,
         not args.dynamic_models,
         max_gen_tokens=args.max_gen_tokens,
-        batch_prefill=args.batch_prefill or None,
+        batch_prefill=None,
         model_dtype=args.model_dtype,
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,
@@ -1559,6 +1545,8 @@ def export_liquid_from_args(args: argparse.Namespace):
         keep_conv1d=args.keep_conv1d,
         split_lm_head=args.split_lm_head,
     )
+    from ...model_export.prefill import configure_batch_prefill
+    configure_batch_prefill(exporter, args)
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))

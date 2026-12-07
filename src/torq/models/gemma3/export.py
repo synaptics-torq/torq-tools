@@ -70,7 +70,8 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
         hf_repo: str | None = None,
         hf_repo_subdir: str | os.PathLike | None = None,
         max_gen_tokens: int = 256,
-        batch_prefill: int | None = None,
+        batch_prefill: bool = False,
+        batch_prefill_sizes: tuple[int, ...] | None = None,
         models_dir: str | os.PathLike = "models",
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
@@ -136,19 +137,6 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             raise ValueError("`--trim-vocab` is currently supported only for static Gemma exports")
         if self._split_lm_head and not static_models:
             raise ValueError("`--split-lm-head` is currently supported only for static Gemma exports")
-        if batch_prefill is not None:
-            if batch_prefill < 1:
-                raise ValueError(f"`--batch-prefill` must be positive, got {batch_prefill}")
-            if batch_prefill > max_gen_tokens:
-                raise ValueError(
-                    f"`--batch-prefill` ({batch_prefill}) cannot exceed `--max-gen-tokens` ({max_gen_tokens})"
-                )
-            if not self._split_lm_head:
-                raise ValueError(
-                    "`--batch-prefill` requires `--split-lm-head` "
-                    "(disable the prefill export with `--batch-prefill 0`)"
-                )
-        self._batch_prefill = batch_prefill
 
         opt_config = ORTOptimizerConfig(
             num_heads=self._config.num_attention_heads,
@@ -163,8 +151,10 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             show_model_info=show_model_info,
             dynamic_quantize=dynamic_quantize,
             convert_dtypes=convert_dtypes,
-            opt_configs={"model": opt_config, "model_prefill": opt_config},
+            opt_configs={"model": opt_config},
             split_weights=split_weights,
+            batch_prefill=batch_prefill,
+            batch_prefill_sizes=batch_prefill_sizes,
         )
 
     def _setup_dirs(self) -> list[Path]:
@@ -232,8 +222,6 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
     def _export_path_for_component(self, component: str) -> Path:
         if component == "model":
             return self._export_dir / self._export_model_filenames[0]
-        if component == "model_prefill":
-            return self._export_dir / "transformer_prefill.onnx"
         return super()._export_path_for_component(component)
 
     def _resolve_source_asset_path(self, asset_name: str) -> Path:
@@ -346,6 +334,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
         ]
 
         patch = [
+            *([EditSpec("ResolveAttentionReshape")] if self._symbolic_prefill else []),
             EditSpec("PrecomputeRotaryTables", (self._max_gen_tokens,)),
             EditSpec("EliminateTranspose"),
             EditSpec("CollapseReshapeChain"),
@@ -367,12 +356,12 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             blocks["model.patch (trim vocab)"] = [
                 EditSpec("TrimLMHeadVocab", (ctx("kept_token_ids"), "logits", ctx("token_id_lut_path"), False))
             ]
+        if self._symbolic_prefill:
+            blocks["model.patch (last token)"] = [EditSpec("TakeLastToken")]
         if self._split_lm_head:
             blocks["model.patch (split LM head)"] = [
                 EditSpec("SplitLMHead", (ctx("lm_head_path"), "logits", "last_hidden_states"))
             ]
-        if self._batch_prefill is not None:
-            blocks["model.patch (batch prefill)"] = [EditSpec("TakeLastToken")]
         return blocks
 
     def _make_model_static(
@@ -471,7 +460,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             self._config.num_attention_heads,
             self._config.num_key_value_heads,
             self._config.head_dim,
-            self._batch_prefill if component == "model_prefill" else 1,
+            self._prefill_chunk_len,
             *self._sliding_attention(),
             ring_buffer=True,
         )
@@ -490,8 +479,8 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
 
         editor.reorder_graph_input("position_ids", 1)
 
-        if component == "model_prefill":
-            editor.apply_specs(blocks["model.patch (batch prefill)"], self._harness)
+        if self._symbolic_prefill:
+            editor.apply_specs(blocks["model.patch (last token)"], self._harness)
 
         if self._split_lm_head:
             lm_head_path = Path(model_path).parent / self._export_model_filenames[1]
@@ -512,16 +501,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
     def make_static(self):
         source_model = self.check_model(self._components["model"])
         self._logger.info("(model) Making graph static...")
-        self._components["model"] = self._make_model_static(source_model)
-        if self._batch_prefill is not None:
-            self._logger.info(
-                "(model_prefill) Making graph static with %d tokens...", self._batch_prefill
-            )
-            self._components["model_prefill"] = self._make_model_static(
-                source_model,
-                component="model_prefill",
-                chunk_len=self._batch_prefill,
-            )
+        self._components["model"] = self._make_model_static(source_model, chunk_len=self._prefill_chunk_len)
 
     def apply_post_static_patches(self, model_path: str | os.PathLike, component: str):
         self._patch_static_model(model_path, component)
@@ -557,8 +537,6 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             repo_id=self._hf_repo,
             n_iters=n_iters,
             lm_head_path=self._export_paths.get("lm_head"),
-            prefill_model_path=self._export_paths.get("model_prefill"),
-            prefill_size=self._batch_prefill,
             sliding_window=self._sliding_attention()[0],
             **validation_kwargs,
         )
@@ -701,7 +679,7 @@ def export_gemma3_from_args(args: argparse.Namespace):
         hf_repo=args.hf_repo,
         hf_repo_subdir=args.hf_repo_subdir,
         max_gen_tokens=args.max_gen_tokens,
-        batch_prefill=args.batch_prefill or None,
+        batch_prefill=None,
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
@@ -715,6 +693,8 @@ def export_gemma3_from_args(args: argparse.Namespace):
         weight_quantization=weight_quantization,
         gptq_checkpoint=gptq_checkpoint,
     )
+    from ...model_export.prefill import configure_batch_prefill
+    configure_batch_prefill(exporter, args)
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))
