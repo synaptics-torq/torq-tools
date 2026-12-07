@@ -669,3 +669,58 @@ class DecomposeStridedConv1D(OnnxGraphEdit):
             "Decomposed Conv1D '%s' (kernel=%d, stride=%d, in_ch=%d) into im2col + MatMul",
             node.name, k, s, c_in
         )
+
+
+@dataclass
+class DecomposeDepthwiseConv1D(OnnxGraphEdit):
+    """Lower an unpadded unit-stride depthwise Conv to fixed-width shifted slices."""
+
+    batch_size: int | None = None
+
+    def match(self, node: gs.Node) -> bool:
+        if node.op != "Conv" or len(node.inputs) < 2 or not isinstance(node.inputs[1], gs.Constant):
+            return False
+        shape = node.inputs[1].shape
+        return len(shape) == 3 and shape[1] == 1 and node.attrs.get("group", 1) == shape[0]
+
+    def transform(self, node: gs.Node):
+        if (any(node.attrs.get("pads", [0, 0])) or node.attrs.get("auto_pad", "NOTSET") not in ("NOTSET", b"NOTSET", "VALID", b"VALID")
+                or list(node.attrs.get("strides", [1])) != [1] or list(node.attrs.get("dilations", [1])) != [1]):
+            raise ValueError("shifted depthwise Conv requires unit stride/dilation and no padding")
+        source, weights = node.inputs[:2]
+        values = weights.values
+        channels, _, width = values.shape
+        base = node.name + "/shifted/"
+
+        def op(kind, name, inputs, dtype, shape=None, **attrs):
+            return self.graph.layer(name=base + name, op=kind, inputs=inputs, attrs=attrs,
+                outputs=[gs.Variable(base + name, dtype=dtype, shape=shape)])[0]
+
+        shape = op("Shape", "shape", [source], np.int64)
+        length = op("Gather", "length", [shape, np.array([2], np.int64)], np.int64, [1])
+        length = op("Sub", "output_length", [length, np.array([width - 1], np.int64)], np.int64, [1])
+        row_shape = [self.batch_size or (source.shape[0] if source.shape else None), channels, None]
+        terms = []
+        for k in range(width):
+            end = op("Add", f"end{k}", [length, np.array([k], np.int64)], np.int64, [1])
+            rows = op("Slice", f"rows{k}", [source, np.array([k], np.int64), end, np.array([2], np.int64)], source.dtype, row_shape)
+            terms.append(op("Mul", f"term{k}", [rows, values[:, :, k].reshape(1, channels, 1)], source.dtype, row_shape))
+        result = terms[0]
+        for k, term in enumerate(terms[1:], 1):
+            result = op("Add", f"sum{k}", [result, term], source.dtype, row_shape)
+        if len(node.inputs) > 2:
+            bias = op("Reshape", "bias", [node.inputs[2], np.array([1, channels, 1], np.int64)], source.dtype)
+            result = op("Add", "biased", [result, bias], source.dtype)
+        old = node.outputs[0]
+        result.name = old.name
+        # A dynamic Slice bound obscures even untouched axes in ONNX inference.
+        # Preserve the known batch/channels on the existing post-conv row slice.
+        for user in old.outputs:
+            if user.op == "Slice" and len(user.inputs) > 3 and isinstance(user.inputs[3], gs.Constant):
+                axes = np.asarray(user.inputs[3].values).reshape(-1).tolist()
+                if axes in ([2], [-1]):
+                    user.outputs[0].shape = list(row_shape)
+        rewire_consumers(list(old.outputs), old, result)
+        self.graph.outputs = [result if out is old else out for out in self.graph.outputs]
+        node.outputs.clear()
+        node.inputs.clear()

@@ -189,10 +189,10 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
     num_heads: int
     kv_num_heads: int
     head_dim: int
-    chunk_len: int = 1
+    chunk_len: int | None = 1
 
     def __post_init__(self):
-        if self.chunk_len < 1:
+        if self.chunk_len is not None and self.chunk_len < 1:
             raise ValueError("chunk_len must be positive")
         return super().__post_init__()
 
@@ -367,6 +367,32 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
             attrs={"perm": [0, 2, 1, 3]},
         )[0]
 
+        def position_offsets(dtype):
+            if self.chunk_len is not None:
+                return gs.Constant(f"{prefix}/pos_offset_values", np.arange(self.chunk_len, dtype=dtype).reshape(1, -1))
+            from .transformer import _sequence_offsets
+            _, offsets = _sequence_offsets(self.graph, q_transposed, prefix + "/sequence")
+            offsets = self.graph.layer(name=prefix + "/offset_cast", op="Cast", inputs=[offsets],
+                attrs={"to": onnx.helper.np_dtype_to_tensor_dtype(np.dtype(dtype))},
+                outputs=[gs.Variable(prefix + "/offset_cast", dtype=dtype)])[0]
+            return self.graph.layer(name=prefix + "/offset_rows", op="Reshape",
+                inputs=[offsets, np.array([1, -1], dtype=np.int64)],
+                outputs=[gs.Variable(prefix + "/offset_rows", dtype=dtype)])[0]
+
+        def symbolic_positions(dtype):
+            # Keep absolute positions integer until the final cast, so the
+            # long-context rotary edit sees one integer position tensor.
+            integer_dtype = seqlen_k.dtype or np.int32
+            start = self.graph.layer(name=prefix + "/position_start", op="Reshape",
+                inputs=[seqlen_k, np.array([1, 1], dtype=np.int64)],
+                outputs=[gs.Variable(prefix + "/position_start", dtype=integer_dtype, shape=[1, 1])])[0]
+            positions = self.graph.layer(name=prefix + "/integer_positions", op="Add",
+                inputs=[start, position_offsets(integer_dtype)],
+                outputs=[gs.Variable(prefix + "/integer_positions", dtype=integer_dtype, shape=[1, "sequence_length"])])[0]
+            return self.graph.layer(name=prefix + "/float_positions", op="Cast", inputs=[positions],
+                attrs={"to": onnx.helper.np_dtype_to_tensor_dtype(np.dtype(dtype))},
+                outputs=[gs.Variable(prefix + "/float_positions", dtype=dtype, shape=[1, "sequence_length"])])[0]
+
         # Apply RoPE to Q and K using runtime sin/cos computation.
         # Instead of storing massive cos/sin lookup tables (64MB),
         # extract inv_freq from the cache and compute cos/sin at runtime.
@@ -388,7 +414,8 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
         cos_unsq = sin_unsq = None
         if do_rotary and inv_freq_const is not None and seqlen_k is not None:
             # Runtime RoPE computation: cos(position * inv_freq), sin(position * inv_freq)
-            pos_float = self.graph.layer(
+            # A symbolic chunk derives its float positions in symbolic_positions().
+            pos_float = None if self.chunk_len is None else self.graph.layer(
                 name=f"{prefix}/pos_cast", op="Cast",
                 inputs=[seqlen_k],
                 outputs=[gs.Variable(f"{prefix}/pos_float")],
@@ -424,19 +451,19 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
             else:
                 # Batched prefill: one position per sequence row,
                 # seqlen_k .. seqlen_k + chunk_len - 1.
-                pos_2d = self.graph.layer(
-                    name=f"{prefix}/pos_reshape", op="Reshape",
-                    inputs=[pos_float, gs.Constant(f"{prefix}/pos_shape", np.array([1, 1], dtype=np.int64))],
-                    outputs=[gs.Variable(f"{prefix}/pos_2d")],
-                )[0]
-                pos_chunk = self.graph.layer(
-                    name=f"{prefix}/pos_offsets", op="Add",
-                    inputs=[pos_2d, gs.Constant(
-                        f"{prefix}/pos_offset_values",
-                        np.arange(self.chunk_len, dtype=np.float32).reshape(1, self.chunk_len),
-                    )],
-                    outputs=[gs.Variable(f"{prefix}/pos_chunk")],
-                )[0]
+                if self.chunk_len is None:
+                    pos_chunk = symbolic_positions(np.float32)
+                else:
+                    pos_2d = self.graph.layer(
+                        name=f"{prefix}/pos_reshape", op="Reshape",
+                        inputs=[pos_float, gs.Constant(f"{prefix}/pos_shape", np.array([1, 1], dtype=np.int64))],
+                        outputs=[gs.Variable(f"{prefix}/pos_2d")],
+                    )[0]
+                    pos_chunk = self.graph.layer(
+                        name=f"{prefix}/pos_offsets", op="Add",
+                        inputs=[pos_2d, position_offsets(np.float32)],
+                        outputs=[gs.Variable(f"{prefix}/pos_chunk")],
+                    )[0]
                 # MatMul: inv_freq(1, hd//2, 1) @ positions(1, chunk) → (1, hd//2, chunk)
                 angles = self.graph.layer(
                     name=f"{prefix}/rope_angles", op="MatMul",
@@ -526,10 +553,7 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
                 )[0]
                 pos_chunk = self.graph.layer(
                     name=f"{prefix}/pos_offsets", op="Add",
-                    inputs=[pos_2d, gs.Constant(
-                        f"{prefix}/pos_offset_values",
-                        np.arange(self.chunk_len, dtype=idx_dtype).reshape(1, self.chunk_len),
-                    )],
+                    inputs=[pos_2d, position_offsets(idx_dtype)],
                     outputs=[gs.Variable(f"{prefix}/pos_chunk")],
                 )[0]
                 cos_pos = self.graph.layer(
@@ -616,7 +640,7 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
 
         # GQA: query head h attends KV head h // group, like HF repeat_kv. Group
         # the query heads by KV head instead of expanding the KV cache:
-        # (B, nh, S, hd) -> (B, kvh, group * S, hd).
+        # (B, nh, S, hd) -> (B, kvh, group * S, hd); a symbolic S is inferred (-1).
         group = nh // kvh
         S = self.chunk_len
 
@@ -636,9 +660,22 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
         )[0]
         q_grouped = self.graph.layer(
             name=f"{prefix}/q_group", op="Reshape",
-            inputs=[q_scaled, gs.Constant(f"{prefix}/q_group_shape", np.array([0, kvh, group * S, hd], dtype=np.int64))],
+            inputs=[q_scaled, gs.Constant(f"{prefix}/q_group_shape", np.array([0, kvh, -1 if S is None else group * S, hd], dtype=np.int64))],
             outputs=[gs.Variable(f"{prefix}/q_grouped")],
         )[0]
+
+        if S is None:
+            cache_shape = self.graph.layer(name=prefix + "/cache_shape", op="Shape", inputs=[k_t],
+                outputs=[gs.Variable(prefix + "/cache_shape", dtype=np.int64)])[0]
+            cache_length = self.graph.layer(name=prefix + "/cache_length", op="Gather",
+                inputs=[cache_shape, np.array([3], dtype=np.int64)],
+                outputs=[gs.Variable(prefix + "/cache_length", dtype=np.int64, shape=[1])])[0]
+            row_shape = self.graph.layer(name=prefix + "/row_shape", op="Concat", attrs={"axis": 0},
+                inputs=[np.array([0, kvh, group, -1], dtype=np.int64), cache_length],
+                outputs=[gs.Variable(prefix + "/row_shape", dtype=np.int64, shape=[5])])[0]
+            group_shape = self.graph.layer(name=prefix + "/group_shape", op="Concat", attrs={"axis": 0},
+                inputs=[np.array([0, kvh, -1], dtype=np.int64), cache_length],
+                outputs=[gs.Variable(prefix + "/group_shape", dtype=np.int64, shape=[4])])[0]
 
         # Attention scores: Q_scaled @ K^T
         attn_scores = self.graph.layer(
@@ -646,11 +683,11 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
             inputs=[q_grouped, k_t],
             outputs=[gs.Variable(f"{prefix}/attn_scores", dtype=np.float32)],
         )[0]
-        if S > 1:
+        if S is None or S > 1:
             # (B, kvh, group, S, L), so the (B, 1, S, L) bias and mask broadcast per query row.
             attn_scores = self.graph.layer(
                 name=f"{prefix}/attn_scores_rows", op="Reshape",
-                inputs=[attn_scores, gs.Constant(f"{prefix}/attn_rows_shape", np.array([0, kvh, group, S, -1], dtype=np.int64))],
+                inputs=[attn_scores, row_shape if S is None else gs.Constant(f"{prefix}/attn_rows_shape", np.array([0, kvh, group, S, -1], dtype=np.int64))],
                 outputs=[gs.Variable(f"{prefix}/attn_scores_by_row")],
             )[0]
 
@@ -673,10 +710,10 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
             outputs=[gs.Variable(f"{prefix}/attn_weights")],
             attrs={"axis": -1},
         )[0]
-        if S > 1:
+        if S is None or S > 1:
             attn_weights = self.graph.layer(
                 name=f"{prefix}/attn_weights_group", op="Reshape",
-                inputs=[attn_weights, gs.Constant(f"{prefix}/attn_group_shape", np.array([0, kvh, group * S, -1], dtype=np.int64))],
+                inputs=[attn_weights, group_shape if S is None else gs.Constant(f"{prefix}/attn_group_shape", np.array([0, kvh, group * S, -1], dtype=np.int64))],
                 outputs=[gs.Variable(f"{prefix}/attn_weights_grouped")],
             )[0]
 
@@ -688,7 +725,7 @@ class ReplaceGroupQueryAttention(OnnxGraphEdit):
         )[0]
         attn_output = self.graph.layer(
             name=f"{prefix}/attn_ungroup", op="Reshape",
-            inputs=[attn_output, gs.Constant(f"{prefix}/attn_heads_shape", np.array([0, nh, S, hd], dtype=np.int64))],
+            inputs=[attn_output, gs.Constant(f"{prefix}/attn_heads_shape", np.array([0, nh, -1 if S is None else S, hd], dtype=np.int64))],
             outputs=[gs.Variable(f"{prefix}/attn_output")],
         )[0]
 

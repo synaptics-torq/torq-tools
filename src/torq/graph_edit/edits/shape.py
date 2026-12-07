@@ -19,6 +19,81 @@ from ._helpers import (
 
 
 @dataclass
+class ResolveAttentionReshape(OnnxGraphEdit):
+    """Keep projection/head-merge reshapes inferred on S alone."""
+
+    def __post_init__(self):
+        self.requires_shape_inference = True
+        super().__post_init__()
+
+    def _target(self, node):
+        if node.op != "Reshape" or len(node.inputs) != 2 or node.attrs.get("allowzero", 0):
+            return None
+        data, target = node.inputs
+        if not target.inputs or target.inputs[0].op != "Concat":
+            return None
+        parts = target.inputs[0].inputs
+        if len(parts) not in (3, 4) or _const_int_list(parts[2]) != [-1]:
+            return None
+        if len(parts) == 3:
+            shape = data.shape
+            # The attention merge transposes [B, H, S, D] to [B, S, H, D].
+            transpose = data.inputs[0] if data.inputs else None
+            if transpose is None or transpose.op != "Transpose" or list(transpose.attrs.get("perm", [])) != [0, 2, 1, 3]:
+                return None
+            heads = transpose.inputs[0]
+            if heads.inputs and heads.inputs[0].op == "Reshape":
+                fixed = _const_int_list(heads.inputs[0].inputs[1])
+                if fixed and len(fixed) == 4 and fixed[0] == 1 and fixed[2] == -1:
+                    shape = [1, None, fixed[1], fixed[3]]
+            if (not shape or len(shape) != 4 or shape[0] != 1
+                    or any(not isinstance(d, int) or d < 1 for d in shape[2:])):
+                return None
+            width = shape[2] * shape[3]
+            source = None
+        else:
+            dim = _const_int_list(parts[3])
+            if not dim or len(dim) != 1 or dim[0] <= 0:
+                return None
+            projection = data.inputs[0] if data.inputs else None
+            if projection and projection.op == "Add":
+                projection = next((t.inputs[0] for t in projection.inputs if t.inputs and t.inputs[0].op == "MatMul"), None)
+            if projection is None or projection.op != "MatMul":
+                return None
+            source, weight = projection.inputs
+            if not source.shape or len(source.shape) != 3 or source.shape[0] != 1 or not weight.shape or len(weight.shape) != 2:
+                return None
+            width = weight.shape[-1]
+            if not isinstance(width, int) or width % dim[0]:
+                return None
+        for axis, part in enumerate(parts[:2]):
+            if axis == 0 and _const_int_list(part) == [1]:
+                continue
+            if not part.inputs or part.inputs[0].op != "Unsqueeze":
+                return None
+            gather = part.inputs[0].inputs[0]
+            if not gather.inputs or gather.inputs[0].op != "Gather":
+                return None
+            shape, index = gather.inputs[0].inputs
+            if _const_int_list(index) != [axis] or not shape.inputs or shape.inputs[0].op != "Shape":
+                return None
+            reference = shape.inputs[0].inputs[0]
+            if source is None:
+                source = reference
+            if reference is not source or not source.shape or len(source.shape) != 3 or source.shape[0] != 1:
+                return None
+        return [1, -1, width // dim[0], dim[0]] if len(parts) == 4 else [1, -1, width]
+
+    def match(self, node):
+        return self._target(node) is not None
+
+    def transform(self, node):
+        target = self._target(node)
+        node.inputs[1] = gs.Constant(node.name + "_sequence_shape", np.array(target, np.int64))
+        node.outputs[0].shape = [1, None, *target[2:]]
+
+
+@dataclass
 class SplitRotarySlices(OnnxGraphEdit):
     """Replace complementary rotary half-slices with one Split, on any axis."""
 

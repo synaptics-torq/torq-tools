@@ -61,26 +61,38 @@ class CommonGraphEditsMixin:
         seq_len: int,
         dims: list[FixedDimMapping] | None = None,
         *,
-        chunk_len: int = 1,
+        chunk_len: int | None = 1,
         batch_dim: str = "batch_size",
         seq_len_dim: str = "sequence_length",
         past_seq_len_dim: str = "past_sequence_length",
     ):
         """Fix the batch, chunk and past-length dims of a decoder's I/O, plus any extra ``dims``."""
+        if chunk_len is None:
+            for inp in self._graph.inputs:
+                if inp.name == "position_ids":
+                    inp.shape = [1, 1]
+                    from .transformer import _sequence_offsets
+                    from ..onnx import rewire_consumers
+                    tokens = next(t for t in self._graph.inputs if t.name in ("input_ids", "inputs_embeds", "token_embedding"))
+                    users = list(inp.outputs)
+                    _, offsets = _sequence_offsets(self._graph, tokens, "position_sequence", axis=1)
+                    positions = self._graph.layer(name="position_sequence_values", op="Add", inputs=[inp, offsets],
+                        outputs=[gs.Variable("position_sequence_values", dtype=inp.dtype, shape=[1, "sequence_length"])])[0]
+                    rewire_consumers(users, inp, positions)
         self.fix_io_dims([
             FixedDimMapping(batch_dim, DimMatchType.EXACT, 1),
-            FixedDimMapping(seq_len_dim, DimMatchType.EXACT, chunk_len),
+            FixedDimMapping(seq_len_dim, DimMatchType.EXACT, "sequence_length" if chunk_len is None else chunk_len),
             FixedDimMapping(past_seq_len_dim, DimMatchType.CONTAINS, seq_len),
             *(dims or []),
         ])
         return self
 
-    def replace_dynamic_kv_cache(self, cur_len, max_tokens):
-        self.apply_edit(ReplaceDynamicKVCache(self._graph, self._graph_name, cur_len, max_tokens))
+    def replace_dynamic_kv_cache(self, cur_len, max_tokens, chunk_len: int | None = 1):
+        self.apply_edit(ReplaceDynamicKVCache(self._graph, self._graph_name, cur_len, max_tokens, chunk_len))
         return self
 
-    def mask_future_attn_scores(self, cur_len, max_tokens):
-        self.apply_edit(MaskFutureAttentionScores(self._graph, self._graph_name, cur_len, max_tokens, self._export_dtype))
+    def mask_future_attn_scores(self, cur_len, max_tokens, chunk_len: int | None = 1):
+        self.apply_edit(MaskFutureAttentionScores(self._graph, self._graph_name, cur_len, max_tokens, self._export_dtype, chunk_len))
         return self
 
     def add_curr_len_input(self, cur_len):
@@ -93,8 +105,8 @@ class CommonGraphEditsMixin:
         )
         return self
 
-    def convert_to_static_index(self):
-        self.apply_edit(ConvertToStaticIndex(self._graph, self._graph_name))
+    def convert_to_static_index(self, chunk_len: int | None = 1):
+        self.apply_edit(ConvertToStaticIndex(self._graph, self._graph_name, chunk_len))
         return self
 
     def replace_simplified_layer_norm(self):
@@ -166,8 +178,8 @@ class CommonGraphEditsMixin:
         self.apply_edit(CollapseGQABroadcast(self._graph, self._graph_name))
         return self
 
-    def group_query_heads(self, num_heads: int, num_kv_heads: int, head_dim: int):
-        self.apply_edit(GroupQueryHeads(self._graph, self._graph_name, num_heads, num_kv_heads, head_dim))
+    def group_query_heads(self, num_heads: int, num_kv_heads: int, head_dim: int, chunk_len: int | None = 1):
+        self.apply_edit(GroupQueryHeads(self._graph, self._graph_name, num_heads, num_kv_heads, head_dim, chunk_len))
         return self
 
     def read_only_kv_cache(self, num_heads: int, num_kv_heads: int, head_dim: int, chunk_len: int = 1, sliding_window: int | None = None, sliding_layers: frozenset[int] = frozenset(), ring_buffer: bool = False):

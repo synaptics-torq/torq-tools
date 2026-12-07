@@ -113,6 +113,19 @@ def residual_layer_boundaries(graph: gs.Graph, num_layers: int) -> list[gs.Tenso
     return boundaries
 
 
+def _sequence_offsets(graph: gs.Graph, tensor: gs.Tensor, name: str, axis: int = -2):
+    """Length and zero-based offsets of a tensor's penultimate (sequence) axis."""
+    shape = graph.layer(name=name + "_shape", op="Shape", inputs=[tensor],
+        outputs=[gs.Variable(name + "_shape", dtype=np.int64)])[0]
+    length = graph.layer(name=name + "_length", op="Gather",
+        inputs=[shape, np.array(axis, dtype=np.int64)], attrs={"axis": 0},
+        outputs=[gs.Variable(name + "_length", dtype=np.int64, shape=[])])[0]
+    offsets = graph.layer(name=name + "_offsets", op="Range",
+        inputs=[np.array(0, dtype=np.int64), length, np.array(1, dtype=np.int64)],
+        outputs=[gs.Variable(name + "_offsets", dtype=np.int64, shape=[None])])[0]
+    return length, offsets
+
+
 @dataclass
 class ReplaceDynamicKVCache(OnnxGraphEdit):
     """
@@ -123,7 +136,7 @@ class ReplaceDynamicKVCache(OnnxGraphEdit):
     Args:
         cur_len (gs.Variable): Graph input to represent current sequence length
         max_tokens (int): Maximum sequence length
-        chunk_len (int): Number of consecutive cache rows to update
+        chunk_len (int | None): Number of consecutive cache rows, or None to derive it from new rows
 
     Raises:
         ValueError: If Concat node doesn't have expected attributes
@@ -137,10 +150,10 @@ class ReplaceDynamicKVCache(OnnxGraphEdit):
 
     cur_len: gs.Variable
     max_tokens: int
-    chunk_len: int = 1
+    chunk_len: int | None = 1
 
     def __post_init__(self):
-        if not 1 <= self.chunk_len <= self.max_tokens:
+        if self.max_tokens < 1 or (self.chunk_len is not None and not 1 <= self.chunk_len <= self.max_tokens):
             raise ValueError("chunk_len must be between 1 and max_tokens")
         self.output_names = {o.name for o in self.graph.outputs}
         return super().__post_init__()
@@ -166,6 +179,7 @@ class ReplaceDynamicKVCache(OnnxGraphEdit):
 
         past_cache_vals, new_cache_val = node.inputs
         output = node.outputs[0]
+        dtype = new_cache_val.dtype or output.dtype or past_cache_vals.dtype
 
         mask_shape = [1, 1, self.max_tokens, 1]
         if not (time_ids := self.graph.tensors().get("time_ids")):
@@ -185,10 +199,17 @@ class ReplaceDynamicKVCache(OnnxGraphEdit):
             )[0]
             placed_cache = new_cache_val
         else:
-            chunk_offsets = gs.Constant(
-                output.name + "_chunk_offsets",
-                np.arange(self.chunk_len, dtype=np.int64).reshape(1, 1, 1, self.chunk_len),
-            )
+            if self.chunk_len is None:
+                chunk_length, offsets = _sequence_offsets(self.graph, new_cache_val, output.name + "_chunk")
+                chunk_offsets = self.graph.layer(name=output.name + "_chunk_offsets_4d", op="Reshape",
+                    inputs=[offsets, np.array([1, 1, 1, -1], dtype=np.int64)],
+                    outputs=[gs.Variable(output.name + "_chunk_offsets_4d", dtype=np.int64, shape=[1, 1, 1, None])])[0]
+            else:
+                chunk_length = gs.Constant(output.name + "_chunk_len", np.asarray([self.chunk_len], dtype=np.int64))
+                chunk_offsets = gs.Constant(
+                    output.name + "_chunk_offsets",
+                    np.arange(self.chunk_len, dtype=np.int64).reshape(1, 1, 1, self.chunk_len),
+                )
             chunk_positions = self.graph.layer(
                 name=output.name + "_chunk_positions",
                 op="Add",
@@ -216,16 +237,16 @@ class ReplaceDynamicKVCache(OnnxGraphEdit):
                     scatter_mask,
                     gs.Constant(
                         output.name + "_scatter_one",
-                        np.asarray(1, dtype=np.dtype(new_cache_val.dtype)),
+                        np.asarray(1, dtype=np.dtype(dtype)),
                     ),
                     gs.Constant(
                         output.name + "_scatter_zero",
-                        np.asarray(0, dtype=np.dtype(new_cache_val.dtype)),
+                        np.asarray(0, dtype=np.dtype(dtype)),
                     ),
                 ],
                 outputs=[gs.Variable(
                     output.name + "_scatter_weights_float",
-                    dtype=new_cache_val.dtype,
+                    dtype=dtype,
                     shape=[1, 1, self.max_tokens, self.chunk_len],
                 )],
             )[0]
@@ -235,7 +256,7 @@ class ReplaceDynamicKVCache(OnnxGraphEdit):
                 inputs=[scatter_weights, new_cache_val],
                 outputs=[gs.Variable(
                     output.name + "_placed_new",
-                    dtype=new_cache_val.dtype,
+                    dtype=dtype,
                     shape=list(past_cache_vals.shape),
                 )],
             )[0]
@@ -244,7 +265,7 @@ class ReplaceDynamicKVCache(OnnxGraphEdit):
                 op="Add",
                 inputs=[
                     self.cur_len,
-                    gs.Constant(output.name + "_chunk_len", np.asarray([self.chunk_len], dtype=np.int64)),
+                    chunk_length,
                 ],
                 outputs=[gs.Variable(output.name + "_chunk_end_value", dtype=np.int64, shape=[1])],
             )[0]
@@ -302,13 +323,13 @@ class MaskFutureAttentionScores(OnnxGraphEdit):
         - Optimizers may CSE-deduplicate identical masks into one shared tensor
 
     Args (extra):
-        chunk_len (int): Number of consecutive query rows to mask
+        chunk_len (int | None): Number of query rows, or None to derive it from scores
     """
 
     cur_len: gs.Variable
     max_tokens: int
     export_dtype: onnx.TensorProto.DataType
-    chunk_len: int = 1
+    chunk_len: int | None = 1
     sliding_window: int | None = None
     sliding_layers: frozenset[int] = frozenset()
 
@@ -317,7 +338,7 @@ class MaskFutureAttentionScores(OnnxGraphEdit):
             raise ValueError("sliding_window must be positive")
         if self.export_dtype not in onnx.TensorProto.DataType.values():
             raise RuntimeError(f"A valid export dtype is required for this edit, received {type(self.export_dtype)}")
-        if not 1 <= self.chunk_len <= self.max_tokens:
+        if self.max_tokens < 1 or (self.chunk_len is not None and not 1 <= self.chunk_len <= self.max_tokens):
             raise ValueError("chunk_len must be between 1 and max_tokens")
         return super().__post_init__()
 
@@ -330,6 +351,7 @@ class MaskFutureAttentionScores(OnnxGraphEdit):
 
         self._check_node_op(node, "Softmax")
 
+        score_consumers = list(node.inputs[0].outputs)
         sliding = _is_sliding_layer(_attention_cache(self.graph, node), self.sliding_window, self.sliding_layers)
 
         # create bool mask where positions > cur_len are effectively blocked
@@ -351,16 +373,25 @@ class MaskFutureAttentionScores(OnnxGraphEdit):
                 export_dtype=self.export_dtype
             )
         query_positions = self.cur_len
-        if self.chunk_len > 1:
+        if self.chunk_len is None or self.chunk_len > 1:
+            if self.chunk_len is None:
+                tokens = next((inp for inp in self.graph.inputs if inp.name in ("input_ids", "token_embedding", "inputs_embeds")), None)
+                shape_source = tokens if tokens is not None else (node.i().inputs[0] if node.i().op == "Add" else node.inputs[0])
+                _, offsets = _sequence_offsets(self.graph, shape_source, node.name + "_query", axis=1 if tokens is not None else -2)
+                offsets = self.graph.layer(name=node.name + "_query_offsets_4d", op="Reshape",
+                    inputs=[offsets, np.array([1, 1, -1, 1], dtype=np.int64)],
+                    outputs=[gs.Variable(node.name + "_query_offsets_4d", dtype=np.int64, shape=[1, 1, None, 1])])[0]
+            else:
+                offsets = gs.Constant(
+                    node.name + "_query_offsets",
+                    np.arange(self.chunk_len, dtype=np.int64).reshape(1, 1, self.chunk_len, 1),
+                )
             query_positions = self.graph.layer(
                 name=node.name + "_query_positions",
                 op="Add",
                 inputs=[
                     self.cur_len,
-                    gs.Constant(
-                        node.name + "_query_offsets",
-                        np.arange(self.chunk_len, dtype=np.int64).reshape(1, 1, self.chunk_len, 1),
-                    ),
+                    offsets,
                 ],
                 outputs=[gs.Variable(
                     node.name + "_query_position_values",
@@ -417,7 +448,6 @@ class MaskFutureAttentionScores(OnnxGraphEdit):
         producer_node: gs.Node = node.i()
         if producer_node.op != "Add":
             producer_output: gs.Variable = node.inputs[0]
-            consumers: list[gs.Node] = producer_output.outputs.copy()
             add_output: gs.Variable = self.graph.layer(
                 name=node.name + "_bias_add",
                 op="Add",
@@ -426,7 +456,7 @@ class MaskFutureAttentionScores(OnnxGraphEdit):
                     gs.Variable(node.name + "_biased", dtype=producer_output.dtype, shape=producer_output.shape)
                 ],
             )[0]
-            rewire_consumers(consumers, producer_output, add_output)
+            rewire_consumers(score_consumers, producer_output, add_output)
         else:
             producer_node.inputs[1] = mask
 
@@ -487,7 +517,7 @@ class ConvertToStaticIndex(OnnxGraphEdit):
     Replaces a runtime-sized range with a fixed-shape position vector.
 
     Args:
-        chunk_len (int): Number of consecutive positions in the fixed vector
+        chunk_len (int | None): Fixed vector length, or None to preserve the shape-derived length
 
     Raises:
         ValueError: If Range limit is not produced by an `Add` op
@@ -499,10 +529,10 @@ class ConvertToStaticIndex(OnnxGraphEdit):
         - Disconnects Range node from the graph
     """
 
-    chunk_len: int = 1
+    chunk_len: int | None = 1
 
     def __post_init__(self):
-        if self.chunk_len < 1:
+        if self.chunk_len is not None and self.chunk_len < 1:
             raise ValueError("chunk_len must be positive")
         return super().__post_init__()
 
@@ -527,7 +557,17 @@ class ConvertToStaticIndex(OnnxGraphEdit):
             )
         range_out: gs.Variable = node.outputs[0]
         replacement = start
-        if self.chunk_len > 1:
+        if self.chunk_len is None:
+            # Range(position, position + S) has a value-dependent extent. Keep
+            # its size on the shape path and apply position only to its values.
+            length = next(inp for inp in limit_prod.inputs if inp is not start)
+            offsets = self.graph.layer(name=node.name + "_sequence_offsets", op="Range",
+                inputs=[np.array(0, dtype=np.int64), length, node.inputs[2]],
+                outputs=[gs.Variable(range_out.name + "_offsets", dtype=np.int64, shape=range_out.shape)])[0]
+            replacement = self.graph.layer(name=node.name + "_sequence_positions", op="Add",
+                inputs=[start, offsets],
+                outputs=[range_out])[0]
+        elif self.chunk_len > 1:
             replacement = self.graph.layer(
                 name=node.name + "_static_positions",
                 op="Add",
@@ -818,7 +858,8 @@ class GroupQueryHeads(OnnxGraphEdit):
 
     Query head ``h`` maps to KV group ``h // (heads / kv)``, matching HF's
     ``repeat_kv``. This removes the per-step copy and scale of the full cache.
-    Valid for single-token decode only.
+    ``chunk_len=None`` keeps the new-token axis symbolic; fixed chunks retain
+    the same grouped head order.
 
     Args:
         num_heads (int): Number of query heads
@@ -829,6 +870,7 @@ class GroupQueryHeads(OnnxGraphEdit):
     num_heads: int
     num_kv_heads: int
     head_dim: int
+    chunk_len: int | None = 1
 
     @staticmethod
     def _unrepeated(tensor: gs.Tensor, *ops: str) -> gs.Tensor | None:
@@ -865,6 +907,7 @@ class GroupQueryHeads(OnnxGraphEdit):
         base = node.name.removesuffix("MatMul")
         heads, kv_heads, head_dim = self.num_heads, self.num_kv_heads, self.head_dim
         group = heads // kv_heads
+        tokens = None if self.chunk_len is None else group * self.chunk_len
         dtype = q.dtype or np.float32
 
         q_grouped = self.graph.layer(
@@ -875,11 +918,11 @@ class GroupQueryHeads(OnnxGraphEdit):
                     name=base + "GQA/QScale",
                     op="Mul",
                     inputs=[q, np.array(q_scale * k_scale, dtype=np.float32)],
-                    outputs=[gs.Variable(base + "GQA/q_scaled", dtype=dtype, shape=[1, heads, 1, head_dim])],
+                    outputs=[gs.Variable(base + "GQA/q_scaled", dtype=dtype, shape=[1, heads, self.chunk_len, head_dim])],
                 )[0],
-                np.array([1, kv_heads, group, head_dim], dtype=np.int64),
+                np.array([1, kv_heads, -1, head_dim], dtype=np.int64),
             ],
-            outputs=[gs.Variable(base + "GQA/q", dtype=dtype, shape=[1, kv_heads, group, head_dim])],
+            outputs=[gs.Variable(base + "GQA/q", dtype=dtype, shape=[1, kv_heads, tokens, head_dim])],
         )[0]
         k_transposed = self.graph.layer(
             name=base + "GQA/KTranspose",
@@ -891,18 +934,30 @@ class GroupQueryHeads(OnnxGraphEdit):
 
         # Scores [1, kv, group, S]; the [1, 1, 1, S] mask Add still broadcasts.
         node.inputs = [q_grouped, k_transposed]
+        if self.chunk_len != 1:
+            length = k_cache.shape[-2]
+            scores = node.outputs[0]
+            rows = self.graph.layer(name=base + "GQA/ScoreRows", op="Reshape",
+                inputs=[scores, np.array([1, kv_heads, group, -1, length], dtype=np.int64)],
+                outputs=[gs.Variable(base + "GQA/score_rows", dtype=dtype)])[0]
+            mask_add.inputs[0] = rows
+            probs = softmax.outputs[0]
+            flattened = self.graph.layer(name=base + "GQA/ProbabilityRows", op="Reshape",
+                inputs=[probs, np.array([1, kv_heads, -1, length], dtype=np.int64)],
+                outputs=[gs.Variable(base + "GQA/probability_rows", dtype=dtype)])[0]
+            context.inputs[0] = flattened
         for tensor in (node.outputs[0], mask_add.outputs[0], softmax.outputs[0]):
             tensor.shape = None
 
         # Context [1, kv, group, D] -> [1, heads, 1, D] for the unchanged head merge.
         context_out = context.outputs[0]
-        grouped_out = gs.Variable(base + "GQA/context", dtype=dtype, shape=[1, kv_heads, group, head_dim])
+        grouped_out = gs.Variable(base + "GQA/context", dtype=dtype, shape=[1, kv_heads, tokens, head_dim])
         context.inputs = [context.inputs[0], v_cache]
         context.outputs = [grouped_out]
         self.graph.layer(
             name=base + "GQA/ContextReshape",
             op="Reshape",
-            inputs=[grouped_out, np.array([1, heads, 1, head_dim], dtype=np.int64)],
+            inputs=[grouped_out, np.array([1, heads, -1, head_dim], dtype=np.int64)],
             outputs=[context_out],
         )
 
@@ -944,14 +999,14 @@ class ReadOnlyKVCache(OnnxGraphEdit):
         num_heads (int): Number of query heads
         num_kv_heads (int): Number of key/value heads
         head_dim (int): Head dimension
-        chunk_len (int): Number of new rows per step
+        chunk_len (int | None): Number of new rows, or None for a symbolic sequence
         ring_buffer (bool): Store only W-1 past rows for selected sliding layers.
     """
 
     num_heads: int
     num_kv_heads: int
     head_dim: int
-    chunk_len: int = 1
+    chunk_len: int | None = 1
     sliding_window: int | None = None
     sliding_layers: frozenset[int] = frozenset()
     ring_buffer: bool = False
@@ -959,19 +1014,19 @@ class ReadOnlyKVCache(OnnxGraphEdit):
     def __post_init__(self):
         if self.ring_buffer and self.sliding_window is not None and self.sliding_window < 2:
             raise ValueError("ring buffers require sliding_window >= 2")
-        if self.sliding_window is not None and self.sliding_layers and not 1 <= self.chunk_len < self.sliding_window:
+        if self.chunk_len is not None and self.sliding_window is not None and self.sliding_layers and not 1 <= self.chunk_len < self.sliding_window:
             raise ValueError("chunk_len must be positive and less than sliding_window")
         return super().__post_init__()
 
 
     @staticmethod
-    def _cache_blend(tensor: gs.Tensor, chunk_len: int):
+    def _cache_blend(tensor: gs.Tensor, chunk_len: int | None):
         """Return ``(update_mask, new_rows, past_slice)`` of a KV cache blend."""
         blend = _producer(tensor, "Where")
         if blend is None:
             return None
         mask, placed, past = blend.inputs
-        if chunk_len > 1:
+        if chunk_len != 1:
             # Rows placed by a one-hot MatMul (ReplaceDynamicKVCache).
             place = _producer(placed, "MatMul")
             if place is None:
@@ -1029,7 +1084,22 @@ class ReadOnlyKVCache(OnnxGraphEdit):
             node = node.inputs[0].inputs[0]
         return node.inputs[1]
 
-    def _masks(self, position: gs.Tensor, max_len: int, rows: int, dtype, sliding: bool = False) -> tuple[gs.Tensor, gs.Tensor | None]:
+    def _row_offsets(self, new_rows, rows, name, dtype=np.int64):
+        if self.chunk_len is not None:
+            return gs.Constant(name, (np.arange(1 if self.chunk_len == 1 else rows) % self.chunk_len).astype(dtype).reshape(1, 1, -1, 1))
+        _, offsets = _sequence_offsets(self.graph, new_rows, name)
+        offsets = self.graph.layer(name=name + "_groups", op="Concat", attrs={"axis": 0},
+            inputs=[offsets] * (self.num_heads // self.num_kv_heads),
+            outputs=[gs.Variable(name + "_groups", dtype=np.int64)])[0]
+        if np.dtype(dtype) != np.dtype(np.int64):
+            offsets = self.graph.layer(name=name + "_cast", op="Cast", inputs=[offsets],
+                attrs={"to": onnx.helper.np_dtype_to_tensor_dtype(np.dtype(dtype))},
+                outputs=[gs.Variable(name + "_cast", dtype=dtype)])[0]
+        return self.graph.layer(name=name + "_rows", op="Reshape",
+            inputs=[offsets, np.array([1, 1, -1, 1], dtype=np.int64)],
+            outputs=[gs.Variable(name + "_rows", dtype=dtype, shape=[1, 1, None, 1])])[0]
+
+    def _masks(self, position: gs.Tensor, max_len: int, rows: int, dtype, sliding: bool = False, new_rows: gs.Tensor | None = None) -> tuple[gs.Tensor, gs.Tensor | None]:
         """Past-row mask ``[1, 1, 1, L]`` and causal new-row mask ``[1, 1, rows, T]``, shared by all layers."""
         tensors = self.graph.tensors()
         keep = tensors.get("attn_mask_keep") or gs.Constant("attn_mask_keep", np.asarray(0.0, dtype=np.float32))
@@ -1048,7 +1118,24 @@ class ReadOnlyKVCache(OnnxGraphEdit):
                 outputs=[gs.Variable("kv_past_mask", dtype=dtype, shape=[1, 1, 1, max_len])],
             )[0]
         new_mask = None
-        if self.chunk_len > 1 and (new_mask := tensors.get("kv_new_mask")) is None:
+        if self.chunk_len is None:
+            new_mask = tensors.get("kv_new_mask")
+            if new_mask is None:
+                _, offsets = _sequence_offsets(self.graph, new_rows, "kv_new")
+                query = self.graph.layer(name="kv_new_queries", op="Unsqueeze",
+                    inputs=[offsets, np.array([1], dtype=np.int64)],
+                    outputs=[gs.Variable("kv_new_queries", dtype=np.int64)])[0]
+                causal = self.graph.layer(name="kv_new_causal", op="LessOrEqual", inputs=[offsets, query],
+                    outputs=[gs.Variable("kv_new_causal", dtype=np.bool_)])[0]
+                mask = self.graph.layer(name="kv_new_causal_mask", op="Where", inputs=[causal, keep, block],
+                    outputs=[gs.Variable("kv_new_causal_mask", dtype=dtype)])[0]
+                mask = self.graph.layer(name="kv_new_group_mask", op="Concat", attrs={"axis": 0},
+                    inputs=[mask] * (self.num_heads // self.num_kv_heads),
+                    outputs=[gs.Variable("kv_new_group_mask", dtype=dtype)])[0]
+                new_mask = self.graph.layer(name="kv_new_mask", op="Unsqueeze",
+                    inputs=[mask, np.array([0, 1], dtype=np.int64)],
+                    outputs=[gs.Variable("kv_new_mask", dtype=dtype, shape=[1, 1, None, None])])[0]
+        elif self.chunk_len > 1 and (new_mask := tensors.get("kv_new_mask")) is None:
             # Query row r is chunk row r % T; it sees new rows up to its own. A float
             # constant, as torq-compile 2.3.0 miscompiles a Where over a constant boolean tensor.
             t = self.chunk_len
@@ -1061,19 +1148,22 @@ class ReadOnlyKVCache(OnnxGraphEdit):
         if sliding:
             sliding_mask = tensors.get("kv_past_mask_sliding")
             if sliding_mask is None:
-                shape = [1, 1, rows if self.chunk_len > 1 else 1, max_len]
-                offsets = (np.arange(shape[2]) % self.chunk_len).reshape(1, 1, -1, 1)
+                shape = [1, 1, rows if self.chunk_len != 1 else 1, max_len]
+                offsets = self._row_offsets(new_rows, rows, "kv_window_offsets")
                 lower_shape = [1, 1, shape[2], 1]
                 if self.chunk_len == 1:
                     # Keep scalar arithmetic at the position's rank: compiler
                     # 2.3.0 cannot lower a rank-changing scalar Add.
-                    offsets = offsets.reshape(position.shape)
+                    offsets = gs.Constant("kv_window_scalar_offset", offsets.values.reshape(position.shape))
                     lower_shape = position.shape
                 lower = self.graph.layer(
                     name="kv_window_lower", op="Add",
-                    inputs=[position, gs.Constant("kv_window_offsets", (offsets - self.sliding_window).astype(np.dtype(position.dtype or np.int64)))],
+                    inputs=[position, offsets],
                     outputs=[gs.Variable("kv_window_lower", dtype=position.dtype, shape=lower_shape)],
                 )[0]
+                lower = self.graph.layer(name="kv_window_start", op="Sub",
+                    inputs=[lower, np.array(self.sliding_window, dtype=np.int64)],
+                    outputs=[gs.Variable("kv_window_start", dtype=position.dtype, shape=lower_shape)])[0]
                 recent = self.graph.layer(
                     name="kv_window_recent", op="Greater", inputs=[self.graph.tensors()["kv_time_axis"], lower],
                     outputs=[gs.Variable("kv_window_recent", dtype=np.bool_, shape=shape)],
@@ -1083,9 +1173,22 @@ class ReadOnlyKVCache(OnnxGraphEdit):
                     outputs=[gs.Variable("kv_past_mask_sliding", dtype=dtype, shape=shape)],
                 )[0]
             past_mask = sliding_mask
+            if self.chunk_len is None:
+                window_mask = tensors.get("kv_new_mask_sliding")
+                if window_mask is None:
+                    _, columns = _sequence_offsets(self.graph, new_rows, "kv_new_window")
+                    query = self._row_offsets(new_rows, rows, "kv_new_window_query")
+                    lower = self.graph.layer(name="kv_new_window_lower", op="Sub",
+                        inputs=[query, np.array(self.sliding_window, dtype=np.int64)],
+                        outputs=[gs.Variable("kv_new_window_lower", dtype=np.int64)])[0]
+                    recent = self.graph.layer(name="kv_new_window_recent", op="Greater", inputs=[columns, lower],
+                        outputs=[gs.Variable("kv_new_window_recent", dtype=np.bool_)])[0]
+                    window_mask = self.graph.layer(name="kv_new_mask_sliding", op="Where", inputs=[recent, new_mask, block],
+                        outputs=[gs.Variable("kv_new_mask_sliding", dtype=dtype)])[0]
+                new_mask = window_mask
         return past_mask, new_mask
 
-    def _ring_mask(self, position, rows, dtype):
+    def _ring_mask(self, position, rows, dtype, new_rows=None):
         """Mask physical slots using the absolute positions they held before this step."""
         tensors = self.graph.tensors()
         if (mask := tensors.get("kv_ring_mask")) is not None:
@@ -1096,7 +1199,7 @@ class ReadOnlyKVCache(OnnxGraphEdit):
             attrs={"to": onnx.TensorProto.INT32},
             outputs=[gs.Variable("kv_ring_position", dtype=np.int32, shape=position.shape)])[0]
         itype = np.dtype(position.dtype or np.int64)
-        shape = [1, 1, rows if self.chunk_len > 1 else 1, length]
+        shape = [1, 1, rows if self.chunk_len != 1 else 1, length]
 
         def op(name, kind, inputs, out_shape):
             return self.graph.layer(name=name, op=kind, inputs=inputs,
@@ -1110,9 +1213,12 @@ class ReadOnlyKVCache(OnnxGraphEdit):
         current = op("kv_ring_current", "Add", [cycle, slots], [1, 1, 1, length])
         previous = op("kv_ring_previous", "Sub", [current, period], [1, 1, 1, length])
         before = op("kv_ring_before", "Less", [slots, start], [1, 1, 1, length])
-        offsets = (np.arange(shape[2]) % self.chunk_len - self.sliding_window).astype(itype)
-        offsets = offsets.reshape(1, 1, -1, 1) if self.chunk_len > 1 else offsets.reshape(position.shape)
-        lower = op("kv_ring_lower", "Add", [position, gs.Constant("kv_ring_offsets", offsets)], [1, 1, shape[2], 1] if self.chunk_len > 1 else position.shape)
+        offsets = self._row_offsets(new_rows, rows, "kv_ring_offsets", itype)
+        if self.chunk_len == 1:
+            offsets = gs.Constant("kv_ring_scalar_offset", offsets.values.reshape(position.shape))
+        lower_shape = [1, 1, shape[2], 1] if self.chunk_len != 1 else position.shape
+        query = op("kv_ring_query", "Add", [position, offsets], lower_shape)
+        lower = op("kv_ring_lower", "Sub", [query, np.array(self.sliding_window, dtype=itype)], lower_shape)
         keep, block = tensors["attn_mask_keep"], tensors["attn_mask_block"]
 
         def mask(name, condition, yes, no, out_shape):
@@ -1133,9 +1239,10 @@ class ReadOnlyKVCache(OnnxGraphEdit):
         sliding = _is_sliding_layer(cache, self.sliding_window, self.sliding_layers)
         base = node.name.rsplit("/", 1)[0] + "/ReadOnlyKV/"
         heads, kv, d, t = self.num_heads, self.num_kv_heads, self.head_dim, self.chunk_len
-        rows = heads // kv * t
+        rows = None if t is None else heads // kv * t
         linear_length = cache.shape[2]
         max_len = self.sliding_window - 1 if sliding and self.ring_buffer else cache.shape[2]
+        score_length = None if t is None else max_len + t
         dtype = q.dtype or np.float32
         k_new, v_new = k_blend[1], v_blend[1]
         k_offset = int(k_blend[2].inputs[1].values.ravel()[0])
@@ -1143,6 +1250,9 @@ class ReadOnlyKVCache(OnnxGraphEdit):
 
         def var(name, shape):
             return gs.Variable(base + name, dtype=dtype, shape=shape)
+
+        def reshape_shape(shape):
+            return np.array([dim if dim is not None else -1 for dim in shape], dtype=np.int64)
 
         def layer(op, name, inputs, shape, **attrs):
             return self.graph.layer(name=base + name, op=op, inputs=inputs, outputs=[var(name, shape)], attrs=attrs)[0]
@@ -1153,7 +1263,7 @@ class ReadOnlyKVCache(OnnxGraphEdit):
                 tensor, np.array([index], dtype=np.int64), np.array([index + 1], dtype=np.int64),
                 np.array([axis], dtype=np.int64),
             ], None)
-            return layer("Reshape", name, [sliced, np.array(shape, dtype=np.int64)], shape)
+            return layer("Reshape", name, [sliced, reshape_shape(shape)], shape)
 
         # Time-major cache: K and V of KV head i are strided [1, L, D] slices.
         cache.shape = [1, max_len, 2 * kv, d]
@@ -1162,14 +1272,14 @@ class ReadOnlyKVCache(OnnxGraphEdit):
         position = self._position(k_blend[0])
         ring = sliding and self.ring_buffer
         # The linear masks share the global length; rings have a separate slot axis.
-        past_mask, new_mask = self._masks(position, linear_length, rows, dtype, sliding and not ring)
+        past_mask, new_mask = self._masks(position, linear_length, rows, dtype, sliding, k_new)
         if ring:
-            past_mask = self._ring_mask(position, rows, dtype)
+            past_mask = self._ring_mask(position, rows, dtype, k_new)
 
         if k_scale != 1.0:
             q = layer("Mul", "q_scaled", [q, np.array(k_scale, dtype=np.float32)], None)
-        qg = layer("Reshape", "q", [q, np.array([1, kv, rows, d], dtype=np.int64)], [1, kv, rows, d])
-        if rows > d:
+        qg = layer("Reshape", "q", [q, reshape_shape([1, kv, rows, d])], [1, kv, rows, d])
+        if rows is not None and rows > d:
             # Prefill: transposing each [L, D] K slice is cheaper than the [L, rows] scores.
             past_scores = [
                 layer("MatMul", f"scores{i}", [
@@ -1179,7 +1289,7 @@ class ReadOnlyKVCache(OnnxGraphEdit):
                 for i in range(kv)
             ]
             past_scores = layer("Concat", "scores_heads", past_scores, [kv, rows, max_len], axis=0)
-            past_scores = layer("Reshape", "past_scores", [past_scores, np.array([1, kv, rows, max_len], dtype=np.int64)], [1, kv, rows, max_len])
+            past_scores = layer("Reshape", "past_scores", [past_scores, reshape_shape([1, kv, rows, max_len])], [1, kv, rows, max_len])
         else:
             q_t = layer("Transpose", "q_t", [qg], [1, kv, d, rows], perm=[0, 1, 3, 2])
             past_scores = [
@@ -1187,29 +1297,35 @@ class ReadOnlyKVCache(OnnxGraphEdit):
                 for i in range(kv)
             ]
             past_scores = layer("Concat", "scores_t_heads", past_scores, [kv, max_len, rows], axis=0)
-            past_scores = layer("Reshape", "scores_t", [past_scores, np.array([1, kv, max_len, rows], dtype=np.int64)], [1, kv, max_len, rows])
+            past_scores = layer("Reshape", "scores_t", [past_scores, reshape_shape([1, kv, max_len, rows])], [1, kv, max_len, rows])
             past_scores = layer("Transpose", "past_scores", [past_scores], [1, kv, rows, max_len], perm=[0, 1, 3, 2])
         past_scores = layer("Add", "past_scores_masked", [past_scores, past_mask], [1, kv, rows, max_len])
         k_new_t = layer("Transpose", "k_new_t", [k_new], [1, kv, d, t], perm=[0, 1, 3, 2])
         new_scores = layer("MatMul", "new_scores", [qg, k_new_t], [1, kv, rows, t])
         if new_mask is not None:
             new_scores = layer("Add", "new_scores_masked", [new_scores, new_mask], [1, kv, rows, t])
-        scores = layer("Concat", "scores", [past_scores, new_scores], [1, kv, rows, max_len + t], axis=-1)
-        probs = layer("Softmax", "probs", [scores], [1, kv, rows, max_len + t], axis=-1)
-        past_probs, new_probs = self.graph.layer(
-            name=base + "probs_split", op="Split", attrs={"axis": -1},
-            inputs=[probs, np.array([max_len, t], dtype=np.int64)],
-            outputs=[var("past_probs", [1, kv, rows, max_len]), var("new_probs", [1, kv, rows, t])],
-        )
+        scores = layer("Concat", "scores", [past_scores, new_scores], [1, kv, rows, score_length], axis=-1)
+        probs = layer("Softmax", "probs", [scores], [1, kv, rows, score_length], axis=-1)
+        if t is None:
+            past_probs = layer("Slice", "past_probs", [probs, np.array([0], dtype=np.int64),
+                np.array([max_len], dtype=np.int64), np.array([-1], dtype=np.int64)], [1, kv, rows, max_len])
+            new_probs = layer("Slice", "new_probs", [probs, np.array([max_len], dtype=np.int64),
+                np.array([np.iinfo(np.int64).max], dtype=np.int64), np.array([-1], dtype=np.int64)], [1, kv, rows, t])
+        else:
+            past_probs, new_probs = self.graph.layer(
+                name=base + "probs_split", op="Split", attrs={"axis": -1},
+                inputs=[probs, np.array([max_len, t], dtype=np.int64)],
+                outputs=[var("past_probs", [1, kv, rows, max_len]), var("new_probs", [1, kv, rows, t])],
+            )
         past_context = [
             layer("MatMul", f"context{i}", [head(past_probs, 1, i, [1, rows, max_len], f"probs{i}"), v_heads[i]], [1, rows, d])
             for i in range(kv)
         ]
         past_context = layer("Concat", "context_heads", past_context, [kv, rows, d], axis=0)
-        past_context = layer("Reshape", "past_context", [past_context, np.array([1, kv, rows, d], dtype=np.int64)], [1, kv, rows, d])
+        past_context = layer("Reshape", "past_context", [past_context, reshape_shape([1, kv, rows, d])], [1, kv, rows, d])
         new_context = layer("MatMul", "new_context", [new_probs, v_new], [1, kv, rows, d])
         context_sum = layer("Add", "context_sum", [past_context, new_context], [1, kv, rows, d])
-        attended = layer("Reshape", "context", [context_sum, np.array([1, heads, t, d], dtype=np.int64)], [1, heads, t, d])
+        attended = layer("Reshape", "context", [context_sum, reshape_shape([1, heads, t, d])], [1, heads, t, d])
         context_out = context.outputs[0]
         rewire_consumers(list(context_out.outputs), context_out, attended)
         if any(out is context_out for out in self.graph.outputs):
@@ -1291,16 +1407,32 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
                 else:
                     stack.append(tensor.inputs[0])
         positions = next(iter(leaves.values())) if len(leaves) == 1 else None
-        if positions is None or positions.shape is None or not all(isinstance(d, int) for d in positions.shape):
+        if positions is None or positions.shape is None or sum(not isinstance(d, int) for d in positions.shape) > 1:
             return None
         return positions, list(nodes.values())
 
     def _angles(self, positions: gs.Variable, nodes: list[gs.Node], angle: gs.Variable) -> tuple[np.ndarray, tuple[int, ...]] | None:
         model = gs.export_onnx(gs.Graph(nodes=nodes, inputs=[positions], outputs=[angle], opset=self.graph.opset))
         session = make_cpu_session(model.SerializeToString())
-        shape, count = positions.shape, int(np.prod(positions.shape))
-        run = lambda ids: session.run(None, {positions.name: ids.astype(self._np_dtype(positions)).reshape(shape)})[0]
-        out_shape = run(np.arange(count)).shape
+        shape = list(positions.shape)
+        dynamic = next((i for i, d in enumerate(shape) if not isinstance(d, int)), None)
+        if dynamic is None:
+            count = int(np.prod(shape))
+            run = lambda ids: session.run(None, {positions.name: ids.astype(self._np_dtype(positions)).reshape(shape)})[0]
+            out_shape = run(np.arange(count)).shape
+        else:
+            fixed = math.prod(d for d in shape if isinstance(d, int))
+            if fixed != 1:
+                return None
+            def run(ids):
+                concrete = [len(ids) if i == dynamic else d for i, d in enumerate(shape)]
+                return session.run(None, {positions.name: ids.astype(self._np_dtype(positions)).reshape(concrete)})[0]
+            two, three = run(np.arange(2)).shape, run(np.arange(3)).shape
+            changing = [i for i, (a, b) in enumerate(zip(two, three)) if a != b]
+            if len(changing) != 1:
+                return None
+            out_shape = tuple(-1 if i in changing else d for i, d in enumerate(two))
+            count = self.max_positions
         rows = [run(np.arange(start, start + count)).reshape(count, -1) for start in range(0, self.max_positions, count)]
         # Row i must depend only on flattened position i.
         if not np.array_equal(run(np.arange(count)[::-1]).reshape(count, -1), rows[0][::-1]):
@@ -1325,7 +1457,7 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
                 name=base + suffix, op=op, inputs=inputs,
                 outputs=[gs.Variable(base + suffix + "_out", dtype=int_dtype, shape=[count, 1])],
             )[0]
-            flat = layer("Reshape", "/positions", [positions, np.array([count, 1], dtype=np.int64)])
+            flat = layer("Reshape", "/positions", [positions, np.array([-1 if count is None else count, 1], dtype=np.int64)])
             high = layer("Div", "/high", [flat, radix])
             low = layer("Sub", "/low", [flat, layer("Mul", "/high_scaled", [high, radix])])
             rows = -(-self.max_positions // self._base)
@@ -1365,7 +1497,8 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
             self._logger.warning("'%s' angle is not position-major in '%s', skipping", node.name, positions.name)
             return
         angles, shape = found
-        count, dtype = int(np.prod(positions.shape)), angles.dtype
+        count = int(np.prod(positions.shape)) if all(isinstance(d, int) for d in positions.shape) else None
+        dtype = angles.dtype
         angles = angles.astype(np.float64)
         offset, step = angles[0], (angles[-1] - angles[0]) / (len(angles) - 1)
         if not np.allclose(angles, offset + np.arange(len(angles))[:, None] * step, rtol=1e-5, atol=1e-5):
@@ -1394,9 +1527,14 @@ class PrecomputeRotaryTables(OnnxGraphEdit):
         out = node.outputs[0]
         replacement = self.graph.layer(
             name=name + "/rotary_reshape", op="Reshape", inputs=[combined, np.array(shape, dtype=np.int64)],
-            outputs=[gs.Variable(out.name + "_table", dtype=dtype, shape=list(shape))],
+            outputs=[gs.Variable(out.name + "_table", dtype=dtype, shape=[None if d == -1 else d for d in shape])],
         )[0]
         rewire_consumers(out.outputs.copy(), out, replacement)
+        if any(output is out for output in self.graph.outputs):
+            original_name = out.name
+            out.name += "_original"
+            replacement.name = original_name
+            self.graph.outputs = [replacement if output is out else output for output in self.graph.outputs]
         node.outputs.clear()
         self._logger.debug("Replaced '%s' with %d-position rotary tables", node.name, self.max_positions)
 
