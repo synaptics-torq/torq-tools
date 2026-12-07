@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright © 2026 Synaptics Incorporated.
 
-"""E-2: ``--batch-prefill`` auto-raises the NSS program-space budget.
-
-16-layer batched prefill emits ~10.2 MB of NSS programs vs the compiler's
-8 MB default, so every exporter with ``--batch-prefill`` (gemma3, liquid,
-liquid-vl — all funnel through the base ``export_torq``) must add
-``--torq-max-nss-programs-size`` without the user having to.
-"""
+"""Derived compile flags preserve user overrides and stage runtime assets."""
 
 import ml_dtypes
 import numpy as np
@@ -43,27 +37,54 @@ def _fake_compile(monkeypatch) -> list:
     return calls
 
 
-def _exporter(tmp_path, batch_prefill=None):
+def _exporter(tmp_path, extra_flags=()):
     exporter = StubExporter(tmp_path, {"model": _tiny_model()})
     exporter.export_onnx(validate=False, cleanup=False)
-    exporter._batch_prefill = batch_prefill
+    exporter._auto_torq_compile_extras = lambda: list(extra_flags)
     return exporter
 
 
-def test_batch_prefill_adds_nss_programs_size_flag(tmp_path, monkeypatch):
+def test_run_options_add_nss_programs_size_flag(tmp_path, monkeypatch):
     calls = _fake_compile(monkeypatch)
-    _exporter(tmp_path, batch_prefill=64).export_torq()
+    _exporter(tmp_path, ["--torq-max-nss-programs-size", "402653184"]).export_torq()
 
     assert calls == [["--torq-max-nss-programs-size", "402653184"]]
 
 
+def test_compile_receives_inferred_intermediate_shapes(tmp_path, monkeypatch):
+    exporter = _exporter(tmp_path)
+    graph = _tiny_model().graph
+    graph.node[0].output[0] = "intermediate"
+    graph.node.append(onnx.helper.make_node("Relu", ["intermediate"], ["y"]))
+    path = exporter._export_paths["model"]
+    onnx.save(onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 17)]), path)
+
+    def compile_checked_model(input_model, output_dir, **kwargs):
+        model = onnx.load(input_model)
+        intermediate = next(v for v in model.graph.value_info if v.name == "intermediate")
+        assert intermediate.type.tensor_type.shape.dim[0].dim_value == 2
+
+    monkeypatch.setattr(me, "export_torq", compile_checked_model)
+    exporter.export_torq()
+
+
 def test_existing_nss_flag_is_not_duplicated(tmp_path, monkeypatch):
     calls = _fake_compile(monkeypatch)
-    _exporter(tmp_path, batch_prefill=64).export_torq(
+    _exporter(tmp_path, ["--torq-max-nss-programs-size", "402653184"]).export_torq(
         torq_compile_args=["--torq-max-nss-programs-size", "999"]
     )
 
     assert calls == [["--torq-max-nss-programs-size", "999"]]
+
+
+def test_symbolic_decoder_drops_run_derived_nss_flag(tmp_path, monkeypatch):
+    calls = _fake_compile(monkeypatch)
+    monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
+    exporter = _exporter(tmp_path, ["--torq-max-nss-programs-size", "402653184"])
+    exporter._symbolic_prefill, exporter._batch_prefill_sizes = True, (1, 4)
+    exporter.export_torq()
+
+    assert calls == [["--iree-scheduling-optimize-bindings=false", "--torq-batch-sizes=1,4"]]
 
 
 def test_convert_io_flag_stages_runtime_dtype_artefacts(tmp_path, monkeypatch):
