@@ -214,7 +214,13 @@ def compile_mlir_for_vm(
                 "--torq-target-host-triple=native"
             ]
 
-    if TORQ_C_PYAPI and not use_binary:
+    # An explicit compiler pin (--compiler-path or TORQ_COMPILER_PATH) selects
+    # the binary: the Python API always compiles with its own bundled compiler,
+    # so honoring the pin means bypassing the API. Preflight and version checks
+    # resolve through the same _resolve_compiler, so pinning now means the
+    # checked compiler is the one that compiles.
+    pinned = compiler_path or os.environ.get("TORQ_COMPILER_PATH")
+    if TORQ_C_PYAPI and not use_binary and not pinned:
         compiled_bytes = torq_c.compile_file(
             str(mlir_model),
             target_backends=[target],

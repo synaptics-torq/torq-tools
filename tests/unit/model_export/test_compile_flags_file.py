@@ -354,3 +354,38 @@ def test_compile_driver_loads_flags_from_model_dir(tmp_path, monkeypatch):
                                       "--compile-flags", "--a", "--user"])
     tc.main()
     assert compile_calls[1] == ["--a", "--a", "--user"]
+
+
+def test_explicit_compiler_pin_compiles_with_the_binary(monkeypatch, tmp_path):
+    """--compiler-path / TORQ_COMPILER_PATH pin the compiler that actually
+    compiles: the Python API (which always uses its own bundled compiler) is
+    bypassed, so preflight, version checks and compilation resolve to the
+    same binary."""
+    import torq.utils.compile as tc
+
+    api_calls, bin_calls = [], []
+
+    class FakeAPI:
+        def compile_file(self, *a, **k):
+            api_calls.append(a)
+            return b""
+
+    monkeypatch.setattr(tc, "TORQ_C_PYAPI", True)
+    monkeypatch.setattr(tc, "torq_c", FakeAPI())
+    monkeypatch.setattr(tc.subprocess, "check_output", lambda cmd, **k: bin_calls.append(cmd))
+    mlir, out = tmp_path / "model.mlir", tmp_path / "model.vmfb"
+
+    # No pin: the Python API compiles, as before.
+    tc.compile_mlir_for_vm(mlir, out)
+    assert len(api_calls) == 1 and not bin_calls
+
+    # Explicit pin: the binary compiles, with the flags.
+    tc.compile_mlir_for_vm(mlir, out, compiler_path="/opt/torq-compile", compiler_args=["--a"])
+    assert len(api_calls) == 1
+    assert bin_calls[-1][:4] == ["/opt/torq-compile", str(mlir), "-o", str(out)]
+    assert "--a" in bin_calls[-1]
+
+    # Env pin: same.
+    monkeypatch.setenv("TORQ_COMPILER_PATH", "/env/torq-compile")
+    tc.compile_mlir_for_vm(mlir, out)
+    assert len(api_calls) == 1 and bin_calls[-1][0] == "/env/torq-compile"
