@@ -68,6 +68,30 @@ def test_decoder_flags_config_and_companion_scope(tmp_path, monkeypatch):
             decoder_compile_flags(export, flags, "model")
 
 
+def test_decoder_flags_recorded_in_compile_flags_snapshot(tmp_path, monkeypatch):
+    """The snapshot a standalone recompile reads must carry the batch-prefill
+    flags, and a rerun with different sizes replaces them instead of piling up."""
+    monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
+    snapshot = tmp_path / "compile_flags.json"
+    snapshot.write_text(json.dumps({"flags": ["--a"]}) + "\n")
+    export = SimpleNamespace(_symbolic_prefill=True, _batch_prefill_sizes=(1, 3, 8),
+                             _export_paths={"model": tmp_path / "transformer.onnx"})
+    result = decoder_compile_flags(export, ["--a"], "model")
+    assert result == ["--a", "--iree-scheduling-optimize-bindings=false", "--torq-batch-sizes=1,3,8"]
+    assert json.loads(snapshot.read_text())["flags"] == result
+    # Rerun with new sizes: one batch-sizes entry, and non-batch flags survive.
+    export._batch_prefill_sizes = (1, 4)
+    decoder_compile_flags(export, ["--a"], "model")
+    recorded = json.loads(snapshot.read_text())["flags"]
+    assert recorded == ["--a", "--iree-scheduling-optimize-bindings=false", "--torq-batch-sizes=1,4"]
+    # A dir without a snapshot (no validated model flags) is left alone.
+    other = tmp_path / "empty"
+    other.mkdir()
+    export._export_paths = {"model": other / "transformer.onnx"}
+    decoder_compile_flags(export, ["--a"], "model")
+    assert not (other / "compile_flags.json").exists()
+
+
 def test_onnx_only_explicit_sizes_and_conflicts():
     export = SimpleNamespace(_static_models=True, _max_gen_tokens=16)
     args = SimpleNamespace(batch_prefill=None, batch_prefill_sizes=(1, 8), skip_torq=True, compiler_path=None)
