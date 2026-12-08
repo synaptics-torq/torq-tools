@@ -13,7 +13,7 @@ from pathlib import Path
 import onnx
 from onnx import numpy_helper
 
-from ..utils.compile import _resolve_compiler
+from ..utils.compile import COMPILE_FLAGS_FILE, _resolve_compiler
 
 
 SEQUENCE_DIM = "sequence_length"
@@ -150,7 +150,9 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
             raise ValueError("size probing found no supported sizes; provide --batch-prefill-sizes explicitly")
         exporter._batch_prefill_sizes = canonical_sizes(report.chosen)
     write_batch_prefill_config(exporter)
-    return [*flags, "--torq-batch-sizes=" + ",".join(map(str, exporter._batch_prefill_sizes))]
+    final = [*flags, "--torq-batch-sizes=" + ",".join(map(str, exporter._batch_prefill_sizes))]
+    record_batch_prefill_flags(exporter, final)
+    return final
 
 
 @contextmanager
@@ -172,6 +174,24 @@ def validation_prefill_sizes(exporter):
                 path.unlink(missing_ok=True)
             else:
                 path.write_text(text)
+
+
+def record_batch_prefill_flags(exporter, flags):
+    """Record the final batch-prefill flags in each variant's compile_flags.json
+    snapshot, so a standalone recompile from the export dir keeps them. The
+    snapshot is a flat flag list shared by all components; --torq-batch-sizes is
+    a no-op for static ones. Replaces any earlier batch-prefill entry so a rerun
+    with different sizes cannot leave two --torq-batch-sizes flags."""
+    names = ("--torq-batch-sizes", "--iree-scheduling-optimize-bindings")
+    batch = list(dict.fromkeys(f for f in flags if f.split("=", 1)[0] in names))
+    for root in {Path(path).parent for path in exporter._export_paths.values()}:
+        path = root / COMPILE_FLAGS_FILE
+        if not path.is_file():
+            continue
+        config = json.loads(path.read_text())
+        recorded = [f for f in config.get("flags") or [] if f.split("=", 1)[0] not in names]
+        config["flags"] = [*recorded, *batch]
+        path.write_text(json.dumps(config, indent=2) + "\n")
 
 
 def write_batch_prefill_config(exporter):
