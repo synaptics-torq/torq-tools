@@ -340,9 +340,10 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
     def _find_prefill_model(
         model_path: str | os.PathLike,
         prefill_pattern: str,
+        model: InferenceRunner | None = None,
     ) -> Path | None:
         """Locate the batched prefill model exported alongside a static transformer."""
-        if batch_prefill_sizes(model_path):
+        if batch_prefill_sizes(model if model is not None else model_path):
             return None  # a symbolic decoder prefills itself; ignore leftover companions
         return find_single_data_file(model_path, prefill_pattern, "prefill model")
 
@@ -380,8 +381,9 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         prefill_size: int | None = None,
         lm_head_path: str | os.PathLike | None = None,
     ) -> "LiquidStatic":
+        model = ORTInferenceRunner(model_path, n_threads=n_threads)
         prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, f"{Path(model_path).stem}_prefill.onnx"
+            model_path, f"{Path(model_path).stem}_prefill.onnx", model
         )
         prefill_model = (
             ORTInferenceRunner(prefill_model_path, n_threads=n_threads)
@@ -391,7 +393,7 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
             prefill_size = cls._infer_prefill_size(prefill_model)
         lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.onnx")
         return cls(
-            ORTInferenceRunner(model_path, n_threads=n_threads),
+            model,
             max_prompt_tokens=max_inp_len,
             max_gen_tokens=max_gen_tokens,
             instruct_model=instruct_model,
@@ -423,12 +425,13 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         prefill_size: int | None = None,
         lm_head_path: str | os.PathLike | None = None,
     ) -> "LiquidStatic":
+        model = VMFBInferenceRunner(model_path, n_threads=n_threads)
         prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, f"{Path(model_path).stem}_prefill.vmfb"
+            model_path, f"{Path(model_path).stem}_prefill.vmfb", model
         )
         lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.vmfb*")
         return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
+            model,
             max_prompt_tokens=max_inp_len,
             max_gen_tokens=max_gen_tokens,
             instruct_model=instruct_model,
@@ -472,7 +475,8 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         model: InferenceRunner,
         tokens: list[int],
         curr_seq_len: int,
-    ) -> tuple[int, list[np.ndarray]]:
+        sample: bool = True,
+    ) -> tuple[int | None, list[np.ndarray]]:
         token_ids = np.asarray(tokens, dtype=np.int64)
         if isinstance(self._token_embeddings, np.ndarray):
             inputs = {
@@ -492,11 +496,13 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
                 [1, self._kv_cache_len], dtype=np.int64
             )
         logits, *cache = model.infer(inputs)
+        if not sample:
+            return None, cache
         if self._lm_head is not None:
             # With a split LM head the decode model's and prefill model's
             # first output is the hidden state, not logits; run it through
             # the standalone head.
-            logits = self._lm_head.infer({"last_hidden_states": logits})[0]
+            logits = self._lm_head.infer({"last_hidden_states": logits[:, -1:]})[0]
         next_token = self.sample_next_token(logits[0, -1])
         return next_token, cache
 

@@ -166,6 +166,15 @@ class OnnxModelExporterBase(ABC):
                 if src_path.is_file() and src_path.name != "compile_flags.json":
                     dst_path = dst_dir / src_path.name
                     if src_path.resolve() != dst_path.resolve():
+                        if src_path.name == "config.json":
+                            try:
+                                config = json.loads(src_path.read_text())
+                            except json.JSONDecodeError:
+                                config = None
+                            if isinstance(config, dict) and "batch_prefill_sizes" in config:
+                                config.pop("batch_prefill_sizes")
+                                dst_path.write_text(json.dumps(config, indent=2) + "\n")
+                                continue
                         shutil.copy2(src_path, dst_path)
 
     # Dtypes --torq-convert-io-dtype converts the vmfb I/O to.
@@ -509,15 +518,11 @@ class OnnxModelExporterBase(ABC):
             for path in self._export_paths.values():
                 save_onnx(load_onnx_lazy(path), path)
 
-        from .prefill import validation_prefill_sizes, write_batch_prefill_config
-        write_batch_prefill_config(self)
-
         if validate:
             if self._skip_export:
                 self._logger.warning("Skipping validation as components %s have not been exported", str(self._skip_export))
             else:
-                with validation_prefill_sizes(self):
-                    self.validate_onnx()
+                self.validate_onnx()
 
     def dynamic_quantize_models(
         self,

@@ -73,7 +73,7 @@ torq-export-model gemma3 --instruct-model --trim-vocab --weight-quantization non
 torq-export-model gemma3 --instruct-model --trim-vocab --weight-quantization int8
 ```
 
-The selected variant emits one `transformer.vmfb` function for decoding and the supported prefill sizes, recorded in `config.json`. See [output variants](../README.md#output-variants-and-runtime-assets) before reusing compiled files from another run.
+The selected variant emits one `transformer.vmfb` function for decoding and the supported prefill sizes, recorded in the VMFB entry point's reflection. See [output variants](../README.md#output-variants-and-runtime-assets) before reusing compiled files from another run.
 
 ## Model-specific export flags
 
@@ -121,7 +121,7 @@ torq-export-model gemma3 --instruct-model --trim-vocab
 
 - The LM head is split (default). The vocabulary is trimmed and the exporter also quantizes the trimmed LM head rows with the GPTQ weights.
 - For each model, the log shows a "Quantization summary" line: KL divergence, cosine similarity and max absolute error of the logits against the fp32 model.
-- Output: `models/<repo>/export/trim/split_lm_head/quantized/static/` (`transformer.onnx`, `lm_head.onnx`) and `compiled/` (the `.vmfb` files and the host files: `.npy` in the runtime dtype, `tokenizer.json`, `config.json` with the compiled prefill sizes).
+- Output: `models/<repo>/export/trim/split_lm_head/quantized/static/` (`transformer.onnx`, `lm_head.onnx`) and `compiled/` (the `.vmfb` files and the host files: `.npy` in the runtime dtype, `tokenizer.json`, `config.json`).
 - The quantization summary is not a prefill accuracy measurement. Validate complete prompts on the compiled decoder.
 
 To use your own GPTQ checkpoint (compressed-tensors `pack-quantized` safetensors, group size 32), pass `--gptq-checkpoint DIR`. Other sources (another `--hf-repo`, the base model, `-s 1b`) and `--no-gptq` use round-to-nearest INT4 weights. `--dynamic-quantize` turns the weight quantization off.

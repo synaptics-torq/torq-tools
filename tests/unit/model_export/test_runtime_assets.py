@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright © 2026 Synaptics Incorporated.
 
+import json
 import ml_dtypes
 import numpy as np
 import pytest
@@ -75,11 +76,13 @@ def test_copy_runtime_assets_can_skip_tables_and_copy_to_itself(tmp_path):
     exporter = StubExporter(tmp_path, {})
     source = tmp_path / "source"
     source.mkdir()
-    (source / "config.json").write_text("{}")
+    source_config = {"batch_prefill_sizes": [1, 8], "hidden_size": 8}
+    (source / "config.json").write_text(json.dumps(source_config))
     np.save(source / "table.npy", np.zeros(1))
     destination = tmp_path / "destination"
     exporter._copy_runtime_assets(destination, source, include_npy_data=False)
-    assert (destination / "config.json").read_text() == "{}"
+    assert json.loads((destination / "config.json").read_text()) == {"hidden_size": 8}
+    assert json.loads((source / "config.json").read_text()) == source_config
     assert not (destination / "table.npy").exists()
     exporter._copy_runtime_assets(source, source)
-    assert (source / "config.json").read_text() == "{}"
+    assert json.loads((source / "config.json").read_text()) == source_config

@@ -4,6 +4,7 @@
 from pathlib import Path
 from dataclasses import replace
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,6 +16,7 @@ from torq.inference.transformers import (
     StaticDecoderOnlyRunner,
 )
 from torq.models.gemma3._inference import Gemma3Dynamic, Gemma3Static
+from torq.models.liquid._inference import LiquidStatic
 from torq.models.smollm2._inference import SmolLM2Dynamic
 
 
@@ -189,6 +191,15 @@ class _RowsRunner(_FakeRunner):
         return [logits, *(np.full(c[:, :1].shape, pos + 1, np.float32) for c in cache)]
 
 
+class _HiddenStateRunner(_FakeRunner):
+    def infer(self, inputs):
+        _, *cache = super().infer(inputs)
+        count = inputs["input_ids"].shape[1]
+        hidden = np.zeros((1, count, 5), np.float32)
+        hidden[0, -1, 0] = count
+        return [hidden, *cache]
+
+
 def test_static_runner_writes_read_only_cache_rows_at_their_position():
     runner = _DemoStatic(_RowsRunner(tokens=[3, 3, 2]))
     runner.run("12")
@@ -359,6 +370,54 @@ def test_symbolic_prefill_chunks_one_model_and_checks_context(tmp_path):
         _DemoStatic(model, prefill_model=_FakeRunner(), prefill_size=3)
 
 
+def test_symbolic_split_head_receives_only_final_hidden_row(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"batch_prefill_sizes": [1, 2]}))
+    model = _HiddenStateRunner()
+    model.model_path = tmp_path / "model.onnx"
+    head = _FakeLMHead(3)
+    runner = _DemoStatic(model, lm_head=head)
+    sampled = []
+    runner.sample_next_token = lambda logits: sampled.append(logits) or 0
+
+    _, position = runner._prefill_prompt([1, 2, 3, 4])
+
+    assert position == 4
+    assert [call["input_ids"].shape[1] for call in model.calls] == [2, 2]
+    assert len(head.calls) == 1
+    hidden = head.calls[0]["last_hidden_states"]
+    assert hidden.shape == (1, 1, 5)
+    assert hidden[0, 0, 0] == 2
+    assert len(sampled) == 1
+
+
+def test_liquid_symbolic_split_head_skips_intermediate_sampling():
+    model = _HiddenStateRunner()
+    head = _FakeLMHead(3)
+    runner = LiquidStatic.__new__(LiquidStatic)
+    runner._model = model
+    runner._token_embeddings = None
+    runner._token_id_lut = None
+    runner._lm_head = head
+    runner._hidden_states_name = "last_hidden_states"
+    runner._kv_cache = {"past_key_values.0.key_value": np.zeros((1, 7, 3, 5), np.float32)}
+    runner._kv_cache_len = 7
+    runner._input_names = set()
+    runner._batch_prefill_sizes = (1, 2)
+    runner._context_len = 7
+    sampled = []
+    runner.sample_next_token = lambda logits: sampled.append(logits) or 0
+
+    _, position = runner._prefill_prompt([1, 2, 3, 4])
+
+    assert position == 4
+    assert [call["input_ids"].shape[1] for call in model.calls] == [2, 2]
+    assert len(head.calls) == 1
+    hidden = head.calls[0]["last_hidden_states"]
+    assert hidden.shape == (1, 1, 5)
+    assert hidden[0, 0, 0] == 2
+    assert len(sampled) == 1
+
+
 @pytest.mark.parametrize("count, expected", [(3, [2, 3, 1]), (5, [5, 3, 4])])
 def test_static_runner_wraps_each_ring_independently(count, expected):
     runner = _DemoStatic(_FakeRunner())
@@ -391,6 +450,43 @@ def test_symbolic_config_needs_listed_decode_size(tmp_path):
             batch_prefill_sizes(model)
     config.write_text(json.dumps({"batch_prefill_sizes": None}))
     assert batch_prefill_sizes(model) == ()
+
+
+def test_symbolic_vmfb_reflection_overrides_config(tmp_path):
+    config, model = tmp_path / "config.json", tmp_path / "transformer.vmfb"
+    config.write_text(json.dumps({"batch_prefill_sizes": [1, 8]}))
+    invoker = SimpleNamespace(
+        vm_function=SimpleNamespace(
+            reflection={"torq.batch_sizes": "1,3,8"}
+        )
+    )
+    runner = SimpleNamespace(
+        model_path=model,
+        _invoker=invoker,
+    )
+    assert batch_prefill_sizes(runner) == (1, 3, 8)
+    assert Gemma3Static._find_prefill_model(
+        model, "transformer_prefill.vmfb", runner
+    ) is None
+    fake_model = _FakeRunner()
+    fake_model.model_path = model
+    fake_model._invoker = invoker
+    assert _DemoStatic(fake_model)._batch_prefill_sizes == (1, 3, 8)
+
+
+def test_symbolic_onnx_uses_validation_sizes_without_config(tmp_path):
+    import onnx
+    from torq.inference.runners import ORTInferenceRunner
+
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("Identity", ["input_ids"], ["output"])],
+        "main",
+        [onnx.helper.make_tensor_value_info("input_ids", onnx.TensorProto.INT64, [1, "sequence_length"])],
+        [onnx.helper.make_tensor_value_info("output", onnx.TensorProto.INT64, [1, "sequence_length"])],
+    )
+    path = tmp_path / "transformer.onnx"
+    onnx.save(onnx.helper.make_model(graph), path)
+    assert batch_prefill_sizes(ORTInferenceRunner(path)) == (1, 3, 8)
 
 
 def test_symbolic_decoder_ignores_leftover_companion(tmp_path):

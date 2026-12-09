@@ -61,7 +61,7 @@ def test_decoder_flags_config_and_companion_scope(tmp_path, monkeypatch):
             "--torq-disable-slicing", "--iree-scheduling-optimize-bindings=false", "--torq-batch-sizes=1,3,8"]
     user_flags = ["--torq-max-nss-programs-size=40000000"]
     assert decoder_compile_flags(export, user_flags, "model", user_flags=user_flags).count(user_flags[0]) == 1
-    assert json.loads((tmp_path / "config.json").read_text()) == {"hidden_size": 8, "batch_prefill_sizes": [1, 3, 8]}
+    assert json.loads((tmp_path / "config.json").read_text()) == {"hidden_size": 8}
     assert decoder_compile_flags(export, ["--torq-convert-dtypes"], "lm_head") == ["--torq-convert-dtypes"]
     for flags in (["--torq-batch-sizes=1,2"], ["--torq-batch-sizes", "1,2"], ["--iree-scheduling-optimize-bindings=true"]):
         with pytest.raises(ValueError):
@@ -244,14 +244,14 @@ def test_liquid_static_positions_preserve_source_integer_type(tmp_path, squeeze,
     assert actual.dtype == onnx.helper.tensor_dtype_to_np_dtype(dtype)
 
 
-def test_validation_prefills_symbolic_decoder_before_probing(tmp_path):
+def test_symbolic_export_does_not_write_batch_sizes_to_config(tmp_path):
     from support.model_export import StubExporter
 
     exporter = StubExporter(tmp_path, {"model": model(input_ids=[1, "sequence_length"])})
     exporter._symbolic_prefill, exporter._batch_prefill_sizes, exporter._max_gen_tokens = True, (), 4
-    seen = []
-    exporter.validate_onnx = lambda: seen.append(json.loads((tmp_path / "export" / "config.json").read_text()))
+    validated = []
+    exporter.validate_onnx = lambda: validated.append(True)
     exporter.export_onnx(cleanup=False)
-    assert seen == [{"batch_prefill_sizes": [1, 3]}]  # capped by the context
+    assert validated == [True]
     assert not (tmp_path / "export" / "config.json").exists()
     assert exporter._batch_prefill_sizes == ()  # still probed at compile time
