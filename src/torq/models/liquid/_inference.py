@@ -343,7 +343,7 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         model: InferenceRunner | None = None,
     ) -> Path | None:
         """Locate the batched prefill model exported alongside a static transformer."""
-        if batch_prefill_sizes(model if model is not None else model_path):
+        if batch_prefill_sizes(model):
             return None  # a symbolic decoder prefills itself; ignore leftover companions
         return find_single_data_file(model_path, prefill_pattern, "prefill model")
 

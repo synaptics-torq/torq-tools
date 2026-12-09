@@ -166,15 +166,6 @@ class OnnxModelExporterBase(ABC):
                 if src_path.is_file() and src_path.name != "compile_flags.json":
                     dst_path = dst_dir / src_path.name
                     if src_path.resolve() != dst_path.resolve():
-                        if src_path.name == "config.json":
-                            try:
-                                config = json.loads(src_path.read_text())
-                            except json.JSONDecodeError:
-                                config = None
-                            if isinstance(config, dict) and "batch_prefill_sizes" in config:
-                                config.pop("batch_prefill_sizes")
-                                dst_path.write_text(json.dumps(config, indent=2) + "\n")
-                                continue
                         shutil.copy2(src_path, dst_path)
 
     # Dtypes --torq-convert-io-dtype converts the vmfb I/O to.

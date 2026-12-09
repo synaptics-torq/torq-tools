@@ -102,7 +102,7 @@ Development compiler wheels use timestamp versions such as `0.dev0+...`. For sym
 
 Symbolic decoders omit the model's NSS program-space setting, which was sized for unbatched graphs, and use the compiler default. An explicit `--compile-flags --torq-max-nss-programs-size=...` keeps the requested budget; set it if compilation reports insufficient NSS program space.
 
-The compiler stores `torq.batch_sizes`, including 1, in each ABI entry point's VMFB reflection. Stage the VMFB alongside the model's `config.json` and runtime tables. Older VMFBs without the reflection key retain the legacy `config.json` fallback. The runner uses the same decoder function for every call, takes the largest supported chunk that fits the remaining prompt, advances position and updates every state, then decodes one token at a time. Calls with unsupported sizes fail in the compiled function. One `main` entry point handles prefill and decode, with the context bound enforced for both.
+The compiler stores `torq.batch_sizes`, including 1, in each ABI entry point's VMFB reflection. Stage the VMFB alongside the model's `config.json` and runtime tables. The runner uses the same decoder function for every call, takes the largest supported chunk that fits the remaining prompt, advances position and updates every state, then decodes one token at a time. Calls with unsupported sizes fail in the compiled function. One `main` entry point handles prefill and decode, with the context bound enforced for both.
 
 ## Read-only KV cache
 

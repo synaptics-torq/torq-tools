@@ -337,7 +337,6 @@ def test_smollm2_stop_rules_are_preserved():
 
 
 def test_symbolic_prefill_chunks_one_model_and_checks_context(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({"batch_prefill_sizes": [1, 3]}))
 
     class ReadOnlyRunner(_FakeRunner):
         def infer(self, inputs):
@@ -348,6 +347,7 @@ def test_symbolic_prefill_chunks_one_model_and_checks_context(tmp_path):
 
     model = ReadOnlyRunner()
     model.model_path = tmp_path / "model.onnx"
+    model._invoker = SimpleNamespace(vm_function=SimpleNamespace(reflection={"torq.batch_sizes": "1,3"}))
     runner = _DemoStatic(model)
     sampled = []
     runner.sample_next_token = lambda logits: sampled.append(logits) or 0
@@ -371,9 +371,9 @@ def test_symbolic_prefill_chunks_one_model_and_checks_context(tmp_path):
 
 
 def test_symbolic_split_head_receives_only_final_hidden_row(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({"batch_prefill_sizes": [1, 2]}))
     model = _HiddenStateRunner()
     model.model_path = tmp_path / "model.onnx"
+    model._invoker = SimpleNamespace(vm_function=SimpleNamespace(reflection={"torq.batch_sizes": "1,2"}))
     head = _FakeLMHead(3)
     runner = _DemoStatic(model, lm_head=head)
     sampled = []
@@ -442,19 +442,17 @@ def test_static_runner_wraps_each_ring_independently(count, expected):
     np.testing.assert_array_equal(runner._kv_cache["conv"], conv)
 
 
-def test_symbolic_config_needs_listed_decode_size(tmp_path):
-    config, model = tmp_path / "config.json", tmp_path / "transformer.vmfb"
-    for sizes in ([3, 8], 8, "1,8"):
-        config.write_text(json.dumps({"batch_prefill_sizes": sizes}))
-        with pytest.raises(ValueError, match="including 1"):
-            batch_prefill_sizes(model)
-    config.write_text(json.dumps({"batch_prefill_sizes": None}))
-    assert batch_prefill_sizes(model) == ()
+@pytest.mark.parametrize("sizes", ["3,8", "1,1", "1,0", "1,invalid", 8])
+def test_symbolic_reflection_needs_distinct_sizes_including_decode(sizes):
+    runner = SimpleNamespace(
+        _invoker=SimpleNamespace(vm_function=SimpleNamespace(reflection={"torq.batch_sizes": sizes}))
+    )
+    with pytest.raises(ValueError, match="including 1"):
+        batch_prefill_sizes(runner)
 
 
-def test_symbolic_vmfb_reflection_overrides_config(tmp_path):
-    config, model = tmp_path / "config.json", tmp_path / "transformer.vmfb"
-    config.write_text(json.dumps({"batch_prefill_sizes": [1, 8]}))
+def test_symbolic_vmfb_reflection_supplies_chunk_sizes(tmp_path):
+    model = tmp_path / "transformer.vmfb"
     invoker = SimpleNamespace(
         vm_function=SimpleNamespace(
             reflection={"torq.batch_sizes": "1,3,8"}
@@ -489,9 +487,11 @@ def test_symbolic_onnx_uses_validation_sizes_without_config(tmp_path):
     assert batch_prefill_sizes(ORTInferenceRunner(path)) == (1, 3, 8)
 
 
-def test_symbolic_decoder_ignores_leftover_companion(tmp_path):
+def test_legacy_config_sizes_do_not_hide_static_companion(tmp_path):
     model, companion = tmp_path / "transformer.vmfb", tmp_path / "transformer_prefill.vmfb"
     companion.touch()
     assert Gemma3Static._find_prefill_model(model, companion.name) == companion
     (tmp_path / "config.json").write_text(json.dumps({"batch_prefill_sizes": [1, 8]}))
-    assert Gemma3Static._find_prefill_model(model, companion.name) is None
+    runner = SimpleNamespace(model_path=model)
+    assert batch_prefill_sizes(runner) == ()
+    assert Gemma3Static._find_prefill_model(model, companion.name, runner) == companion
