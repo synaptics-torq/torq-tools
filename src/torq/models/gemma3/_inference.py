@@ -318,9 +318,10 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
         prefill_size: int | None = None,
         tools: list[dict] | None = None,
     ) -> "Gemma3Static":
+        model = ORTInferenceRunner(model_path, n_threads=n_threads)
         lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.onnx")
         prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, "transformer_prefill.onnx"
+            model_path, "transformer_prefill.onnx", model
         )
         prefill_model = (
             ORTInferenceRunner(prefill_model_path, n_threads=n_threads)
@@ -329,7 +330,7 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
         if prefill_model is not None and prefill_size is None:
             prefill_size = cls._infer_prefill_size(prefill_model)
         return cls(
-            ORTInferenceRunner(model_path, n_threads=n_threads),
+            model,
             max_prompt_tokens=max_inp_len,
             max_gen_tokens=max_gen_tokens,
             instruct_model=instruct_model,
@@ -359,12 +360,13 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
         prefill_size: int | None = None,
         tools: list[dict] | None = None,
     ) -> "Gemma3Static":
+        model = VMFBInferenceRunner(model_path, n_threads=n_threads)
         lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.vmfb*")
         prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, "transformer_prefill.vmfb"
+            model_path, "transformer_prefill.vmfb", model
         )
         return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
+            model,
             max_prompt_tokens=max_inp_len,
             max_gen_tokens=max_gen_tokens,
             instruct_model=instruct_model,
@@ -412,9 +414,10 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
     def _find_prefill_model(
         model_path: str | os.PathLike,
         prefill_pattern: str,
+        model: InferenceRunner | None = None,
     ) -> Path | None:
         """Locate the batched prefill model exported alongside a static transformer."""
-        if batch_prefill_sizes(model_path):
+        if batch_prefill_sizes(model if model is not None else model_path):
             return None  # a symbolic decoder prefills itself; ignore leftover companions
         return Gemma3Static._find_data_file(model_path, prefill_pattern, "prefill model")
 

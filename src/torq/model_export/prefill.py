@@ -7,7 +7,6 @@ import argparse
 import json
 import logging
 import subprocess
-from contextlib import contextmanager
 from pathlib import Path
 
 import onnx
@@ -17,9 +16,6 @@ from ..utils.compile import COMPILE_FLAGS_FILE, _resolve_compiler
 
 
 SEQUENCE_DIM = "sequence_length"
-# Chunk sizes ONNX validation runs a symbolic decoder with before the probe picks
-# the compiled ones: the graph is the same for every S, so mixed chunks suffice.
-VALIDATION_SIZES = (1, 3, 8)
 
 
 def parse_prefill_sizes(value):
@@ -149,31 +145,9 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
         if report is None or not report.chosen:
             raise ValueError("size probing found no supported sizes; provide --batch-prefill-sizes explicitly")
         exporter._batch_prefill_sizes = canonical_sizes(report.chosen)
-    write_batch_prefill_config(exporter)
     final = [*flags, "--torq-batch-sizes=" + ",".join(map(str, exporter._batch_prefill_sizes))]
     record_batch_prefill_flags(exporter, final)
     return final
-
-
-@contextmanager
-def validation_prefill_sizes(exporter):
-    """Let the ONNX runners prefill a symbolic decoder whose sizes are not probed yet."""
-    if not exporter._symbolic_prefill or exporter._batch_prefill_sizes:
-        yield
-        return
-    configs = {Path(path).parent / "config.json" for path in exporter._export_paths.values()}
-    saved = {path: path.read_text() if path.exists() else None for path in configs}
-    exporter._batch_prefill_sizes = tuple(s for s in VALIDATION_SIZES if s <= exporter._max_gen_tokens)
-    try:
-        write_batch_prefill_config(exporter)
-        yield
-    finally:
-        exporter._batch_prefill_sizes = ()
-        for path, text in saved.items():
-            if text is None:
-                path.unlink(missing_ok=True)
-            else:
-                path.write_text(text)
 
 
 def record_batch_prefill_flags(exporter, flags):
@@ -191,16 +165,6 @@ def record_batch_prefill_flags(exporter, flags):
         config = json.loads(path.read_text())
         recorded = [f for f in config.get("flags") or [] if f.split("=", 1)[0] not in names]
         config["flags"] = [*recorded, *batch]
-        path.write_text(json.dumps(config, indent=2) + "\n")
-
-
-def write_batch_prefill_config(exporter):
-    if not exporter._symbolic_prefill or not exporter._batch_prefill_sizes:
-        return
-    for root in {Path(path).parent for path in exporter._export_paths.values()}:
-        path = root / "config.json"
-        config = json.loads(path.read_text()) if path.exists() else {}
-        config["batch_prefill_sizes"] = list(exporter._batch_prefill_sizes)
         path.write_text(json.dumps(config, indent=2) + "\n")
 
 
