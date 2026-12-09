@@ -283,10 +283,8 @@ class LiquidModelExporter(OnnxModelExporterBase):
     ) -> onnx.ModelProto:
         """Load the source ONNX and replace its com.microsoft custom ops.
 
-        `chunk_len` selects the RoPE position layout the GQA decomposition
-        emits: 1 for single-token decode steps, N for the fixed-size batched
-        prefill step.  Called once per component because the two layouts
-        differ.
+        Decoder exports use chunk_len=1 for static decode or chunk_len=None
+        for a symbolic sequence length.
         """
         model_path = self._onnx_dir / "model.onnx"
         if not model_path.exists():

@@ -379,9 +379,8 @@ class LiquidVLModelExporter(LiquidModelExporter):
     def _convert_decoder(self, chunk_len: int = 1, component: str = DECODER) -> onnx.ModelProto:
         """Convert the VL decoder source ONNX (custom ops -> standard ONNX).
 
-        `chunk_len` selects the RoPE position layout the GQA decomposition
-        emits: 1 for single-token decode steps, N for the fixed-size batched
-        prefill step.
+        Decoder exports use chunk_len=1 for static decode or chunk_len=None
+        for a symbolic sequence length.
         """
         model_path = self._onnx_dir / f"{DECODER}.onnx"
         self._val_model_path = model_path
