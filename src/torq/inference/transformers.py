@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Synaptics Incorporated.
 
-import json
 import logging
 import os
 import time
@@ -797,49 +796,38 @@ class StaticEncoderDecoderRunner(EncoderDecoderRunner):
         return np.array([tokens])
 
 
-def batch_prefill_sizes(model: InferenceRunner | str | os.PathLike) -> tuple[int, ...]:
-    """Return symbolic chunk sizes from VMFB reflection, legacy config, or symbolic ONNX."""
-    model_path = Path(model) if isinstance(model, (str, os.PathLike)) else Path(model.model_path)
-    if not isinstance(model, (str, os.PathLike)):
-        invoker = getattr(model, "_invoker", None)
-        vm_function = getattr(invoker, "vm_function", None)
-        reflection = getattr(vm_function, "reflection", None) or {}
-        if "torq.batch_sizes" in reflection:
-            sizes = reflection["torq.batch_sizes"]
-            if isinstance(sizes, str):
-                try:
-                    sizes = [int(part) for part in sizes.split(",")]
-                except ValueError as error:
-                    raise ValueError(
-                        "VMFB torq.batch_sizes must list the compiled sizes, including 1"
-                    ) from error
-            if (
-                not isinstance(sizes, (list, tuple))
-                or any(type(size) is not int or size < 1 for size in sizes)
-                or len(set(sizes)) != len(sizes)
-                or 1 not in sizes
-            ):
+def batch_prefill_sizes(model: InferenceRunner | None) -> tuple[int, ...]:
+    """Return compiled VMFB chunk sizes or validation sizes for symbolic ONNX."""
+    invoker = getattr(model, "_invoker", None)
+    vm_function = getattr(invoker, "vm_function", None)
+    reflection = getattr(vm_function, "reflection", None) or {}
+    if "torq.batch_sizes" in reflection:
+        sizes = reflection["torq.batch_sizes"]
+        if isinstance(sizes, str):
+            try:
+                sizes = [int(part) for part in sizes.split(",")]
+            except ValueError as error:
                 raise ValueError(
                     "VMFB torq.batch_sizes must list the compiled sizes, including 1"
-                )
-            return tuple(sorted(sizes))
+                ) from error
+        if (
+            not isinstance(sizes, (list, tuple))
+            or any(type(size) is not int or size < 1 for size in sizes)
+            or len(set(sizes)) != len(sizes)
+            or 1 not in sizes
+        ):
+            raise ValueError(
+                "VMFB torq.batch_sizes must list the compiled sizes, including 1"
+            )
+        return tuple(sorted(sizes))
 
-    config_path = model_path.parent / "config.json"
-    sizes = json.loads(config_path.read_text()).get("batch_prefill_sizes") if config_path.exists() else None
-    if not sizes:
-        if isinstance(model, ORTInferenceRunner):
-            shapes = model.input_shapes
-            if any(
-                len(shape) > 1 and not isinstance(shape[1], int)
-                for name, shape in shapes.items()
-                if name in ("input_ids", "token_embedding", "inputs_embeds")
-            ):
-                return (1, 3, 8)
-        return ()
-    if not isinstance(sizes, list) or 1 not in sizes:
-        raise ValueError(f"{config_path}: batch_prefill_sizes must list the compiled sizes, including 1")
-    from ..model_export.prefill import canonical_sizes
-    return canonical_sizes(sizes)
+    if isinstance(model, ORTInferenceRunner) and any(
+        len(shape) > 1 and not isinstance(shape[1], int)
+        for name, shape in model.input_shapes.items()
+        if name in ("input_ids", "token_embedding", "inputs_embeds")
+    ):
+        return (1, 3, 8)
+    return ()
 
 
 def find_single_data_file(
