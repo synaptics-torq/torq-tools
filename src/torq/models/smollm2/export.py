@@ -9,7 +9,6 @@ from typing import Literal
 import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
-import ml_dtypes
 from transformers import AutoConfig
 
 from . import add_smollm2_export_args

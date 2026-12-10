@@ -69,6 +69,20 @@ def _identity_model() -> onnx.ModelProto:
     return gs.export_onnx(graph)
 
 
+def test_bf16_source_is_rejected_before_resetting_export_dir(tmp_path):
+    model = _identity_model()
+    model.graph.input[0].type.tensor_type.elem_type = TensorProto.BFLOAT16
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    artifact = export_dir / "model.onnx"
+    artifact.write_bytes(b"previous export")
+
+    exporter = StubExporter(tmp_path, {"model": model})
+    with pytest.raises(ValueError, match="uses BF16 ONNX"):
+        exporter.export_onnx(validate=False)
+    assert artifact.read_bytes() == b"previous export"
+
+
 def test_construction_leaves_existing_export_artifacts_untouched(tmp_path):
     export_dir = tmp_path / "export"
     export_dir.mkdir(parents=True)

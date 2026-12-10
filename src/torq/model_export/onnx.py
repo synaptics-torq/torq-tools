@@ -61,8 +61,7 @@ TORQ_MAX_NSS_PROGRAMS_SIZE = "402653184"
 FP_EXPORT_DTYPE_MAPPING: Final[dict] = {
     "float": onnx.TensorProto.FLOAT,
     "fp32" : onnx.TensorProto.FLOAT,
-    "fp16" : onnx.TensorProto.FLOAT16,
-    "bf16" : onnx.TensorProto.BFLOAT16
+    "fp16" : onnx.TensorProto.FLOAT16
 }
 
 
@@ -120,10 +119,9 @@ class OnnxModelExporterBase(ABC):
         self._show_model_info = show_model_info
         self._dynamic_quantize = dynamic_quantize
         self._opt_configs = opt_configs
-        try:
-            self._onnx_export_dtype = FP_EXPORT_DTYPE_MAPPING.get(self._model_dtype, onnx.TensorProto.FLOAT)
-        except KeyError:
-            raise ValueError(f"Invalid model dtype '{self._model_dtype}', must be one of {list(FP_EXPORT_DTYPE_MAPPING)}")
+        if model_dtype == "bf16":
+            raise ValueError("Use FP32 source ONNX and --torq-convert-dtypes at compile time for BF16")
+        self._onnx_export_dtype = FP_EXPORT_DTYPE_MAPPING.get(model_dtype, onnx.TensorProto.FLOAT)
         self._skip_export = set(skip_export or [])
         # --split-weights: export component files with tensor data above 1024
         # bytes in an external <model>.onnx.data file (see save_onnx); also
@@ -152,7 +150,15 @@ class OnnxModelExporterBase(ABC):
         if self._prepared:
             return
         self._onnx_dir, self._export_dir, self._quantize_dir, self._torq_dir = self._setup_dirs()
-        self._components = self._load_onnx()
+        components = self._load_onnx()
+        for name, model in components.items():
+            graph = model.graph
+            if any(init.data_type == onnx.TensorProto.BFLOAT16 for init in graph.initializer) or any(
+                value.type.tensor_type.elem_type == onnx.TensorProto.BFLOAT16
+                for value in (*graph.input, *graph.output, *graph.value_info)
+            ):
+                raise ValueError(f"Component {name!r} uses BF16 ONNX. Export the original FP32 model.")
+        self._components = components
         self._prepared = True
 
     def _copy_runtime_assets(

@@ -120,7 +120,7 @@ python -m torq.models.<model>.export --skip-torq
 torq-export-model <model> --skip-torq
 ```
 
-The compiler converts dtypes for the standard exports: each model's validated flags in `compile_flags.json` include `--torq-convert-dtypes`. If the change affects Torq compilation, also run the exporter without `--skip-torq` with `torq-compiler` installed, or point the run at a compiler with `TORQ_COMPILER_PATH` / `--compiler-path`.
+The compiler converts dtypes for the standard exports: each model's validated flags in `compile_flags.json` include `--torq-convert-dtypes`. Use the original FP32 ONNX when testing exporter and sensitivity analysis changes. If the change affects Torq compilation, also run the exporter without `--skip-torq` with `torq-compiler` installed, or point the run at a compiler with `TORQ_COMPILER_PATH` / `--compiler-path`.
 
 ### Graph Edit Harness
 

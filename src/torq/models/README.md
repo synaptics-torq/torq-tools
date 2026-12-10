@@ -92,6 +92,10 @@ Qwen, Gemma 3, LFM2.5 and SmolLM2 support read-only KV caches. Each combined cac
 
 Validate fp32 ONNX with ONNX Runtime and compiled models on the target. Check model-specific validation limitations before relying on the export result.
 
+## ONNX BF16 breaking changes
+
+The exporters reject BF16 source ONNX, and Moonshine and Moonshine Streaming have removed `--dtype bf16`. Re-export from the original FP32 source. The validated compiler flags select BF16 for VMFBs, and `--torq-convert-io-dtype` controls their public I/O dtypes.
+
 ## Standalone weight quantization
 
 Quantization can also be a **separate step** applied to the fp32 static ONNX, using the `torq-quantize-model` tool from the `torq-compiler` dependency (`torq.lab.quantization.onnx`; see the torq-compiler user manual for the full flag reference). It quantizes MatMul weights to int8 or int4 and can emit a DequantizeLinear (DQL) model or bake the quantization error into fp32 weights.

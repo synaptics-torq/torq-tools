@@ -413,7 +413,7 @@ class ReplaceConstantDivWithMul(OnnxGraphEdit):
 @dataclass
 class ReplaceInt64FloatCast(OnnxGraphEdit):
     """
-    Replace int64 -> float casts with a look-up table: `output<fp32|fp16|bf16> = LUT[input<int64>]`
+    Replace int64 -> float casts with a look-up table: `output<fp32|fp16> = LUT[input<int64>]`
     """
 
     max_int: int
@@ -435,16 +435,8 @@ class ReplaceInt64FloatCast(OnnxGraphEdit):
             if self._is_integer_type(node.inputs[0].dtype) and node.attrs["to"] in (
                 onnx.TensorProto.FLOAT,
                 onnx.TensorProto.FLOAT16,
-                onnx.TensorProto.BFLOAT16,
             ):
                 int_inp: gs.Variable | gs.Constant = node.inputs[0]
-                cast_dtype = node.attrs["to"]
-                if cast_dtype not in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16, onnx.TensorProto.BFLOAT16):
-                    self._logger.debug(
-                        "Skipping int -> float Cast replacement for node '%s' as target is not float",
-                        node.name
-                    )
-                    return False
                 if not int_inp.shape or not all(isinstance(d, (int, np.integer)) for d in int_inp.shape):
                     self._logger.debug(
                         "Skipping int -> float Cast replacement for node '%s' as input is not static",
@@ -472,7 +464,7 @@ class ReplaceInt64FloatCast(OnnxGraphEdit):
                 f"Cast input must be integer, found {int_inp.dtype} for int -> float cast replacement"
             )
         cast_dtype = node.attrs["to"]
-        if cast_dtype not in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16, onnx.TensorProto.BFLOAT16):
+        if cast_dtype not in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16):
             raise ValueError(
                 f"Cast output must be float, found {onnx.helper.tensor_dtype_to_string(cast_dtype)} for int -> float cast replacement"
             )

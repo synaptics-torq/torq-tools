@@ -464,18 +464,13 @@ class BroadcastOpInputs(OnnxGraphEdit):
                 if self.constants_policy == ConstantBroadcastPolicy.DEFER_RUNTIME:
                     self._add_broadcast_to_tensor(inp, bcast_shape)
                 elif self.constants_policy == ConstantBroadcastPolicy.MATERIALIZE:
-                    export_dtype = inp.export_dtype
-                    if inp.dtype == onnx.TensorProto.BFLOAT16:
-                        dtype = np.float32
-                        export_dtype = onnx.TensorProto.BFLOAT16
-                    else:
-                        dtype = onnx.helper.tensor_dtype_to_np_dtype(inp.dtype) \
-                            if isinstance(inp.dtype, int) else inp.dtype
+                    dtype = (onnx.helper.tensor_dtype_to_np_dtype(inp.dtype)
+                             if isinstance(inp.dtype, int) else inp.dtype)
                     bcast_values = np.broadcast_to(inp.values, bcast_shape).astype(dtype)
                     bcast_const = gs.Constant(
                         name=inp.name + "_bcast",
                         values=bcast_values,
-                        export_dtype=export_dtype
+                        export_dtype=inp.export_dtype
                     )
                     bcast_const.outputs = inp.outputs
                     inp.outputs.clear()

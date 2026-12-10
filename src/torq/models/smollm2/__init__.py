@@ -11,7 +11,6 @@ from ...graph_edit.harness import add_graph_edit_harness_args
 DEFAULT_MODEL_SIZE: Final[str] = "135M"
 DEFAULT_GEN_TOKENS: Final[int] = 64
 DEFAULT_IS_INSTRUCT: Final[bool] = False
-OPTIMUM_DTYPES: Final[list[str]] = ["fp32", "fp16", "bf16"]
 MODEL_SIZES: Final[list[str]] = ["135M", "360M", "1.7B"]
 
 

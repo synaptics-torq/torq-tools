@@ -11,7 +11,6 @@ from ...graph_edit.harness import add_graph_edit_harness_args
 DEFAULT_MODEL_SIZE: Final[str] = "270m"
 DEFAULT_GEN_TOKENS: Final[int] = 256
 DEFAULT_IS_INSTRUCT: Final[bool] = False
-OPTIMUM_DTYPES: Final[list[str]] = ["fp32", "fp16", "bf16"]
 MODEL_SIZES: Final[list[str]] = ["270m", "1b"]
 TRIM_VOCAB_GROUPS: Final[list[str]] = ["latin", "punct", "digits", "digits-non-latin", "other"]
 # The hosted GPTQ INT4 weights belong to this source only (270m, instruct).
