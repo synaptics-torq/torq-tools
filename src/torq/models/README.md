@@ -20,7 +20,6 @@ A normal run loads or exports source ONNX, makes the model static, applies graph
 | `--hf-repo`, `--hf-repo-subdir` | Override the source repository and optional subdirectory |
 | `--onnx-source-dir DIR` | Use local source ONNX and skip downloading; include configuration, tokenizer metadata and chat templates required by the model |
 | `--models-dir DIR` | Source and export base directory (default: `models`); see model guides for path conventions |
-| `--convert-dtypes` | Convert ONNX float tensors to bf16 and int64 to int32 before compilation; standard compiler flag sets already convert dtypes, so this is optional |
 | `--extract-embeddings` / `--no-extract-embeddings` | Move the embedding table to host-side `token_embeddings.npy`; enabled by default where offered |
 | `--trim-vocab` | Keep selected token groups and safety tokens; emit `token_id_lut.npy` |
 | `--trim-vocab-groups` | Groups to keep: `latin`, `punct`, `digits`, `digits-non-latin`, `other` (default: `latin punct digits`) |
@@ -71,7 +70,7 @@ For slow compiles, append `--torq-show-pass-progress` to `--compile-flags`.
 
 ## Output variants and runtime assets
 
-Model guides show the exact directory trees. Topology selectors such as vocabulary trimming and LM-head splitting get separate paths. Compilation uses the selected base, quantized or converted variant; it does not rebuild other variants' compiled files. Regenerating a variant removes its stale compiled artifacts, while compiled base models can survive a run that uses the base ONNX only as input to quantization. Always deploy the artifacts from the selected variant together.
+Model guides show the exact directory trees. Topology selectors such as vocabulary trimming and LM-head splitting get separate paths. Compilation uses the selected base or quantized variant; it does not rebuild other variants' compiled files. Regenerating a variant removes its stale compiled artifacts, while compiled base models can survive a run that uses the base ONNX only as input to quantization. Always deploy the artifacts from the selected variant together.
 
 The shared exporter puts `.vmfb` and imported `.mlir` files in that variant's `compiled/` directory. The `.mlir` files are diagnostic artifacts and are unnecessary on the board. Qwen uses its own Torq output layout, shown in its guide.
 
@@ -91,15 +90,15 @@ Qwen, Gemma 3, LFM2.5 and SmolLM2 support read-only KV caches. Each combined cac
 
 ## Validation
 
-Validate fp32 ONNX with ONNX Runtime. Its CPU MatMul kernel cannot execute bf16 ONNX, so validate converted models on the target or through the appropriate host casting tools. Check model-specific validation limitations before relying on the export result.
+Validate fp32 ONNX with ONNX Runtime and compiled models on the target. Check model-specific validation limitations before relying on the export result.
 
 ## Standalone weight quantization
 
-Quantization can also be a **separate step** applied to the fp32 static ONNX, using the `torq-quantize-model` tool from the `torq-compiler` dependency (`torq.lab.quantization.onnx`; see the torq-compiler user manual for the full flag reference). It quantizes MatMul weights to int8 / int4 / bf16 and can either emit a DequantizeLinear (DQL) model or a single dequantized-bf16 model ready to compile.
+Quantization can also be a **separate step** applied to the fp32 static ONNX, using the `torq-quantize-model` tool from the `torq-compiler` dependency (`torq.lab.quantization.onnx`; see the torq-compiler user manual for the full flag reference). It quantizes MatMul weights to int8 or int4 and can emit a DequantizeLinear (DQL) model or bake the quantization error into fp32 weights.
 
 ### 1. Export the fp32 static ONNX (quantization input)
 
-Skip dtype conversion and compilation to keep the fp32 static graph and the host tables used by sensitivity analysis. For example, with Gemma:
+Skip compilation to keep the fp32 static graph and the host tables used by sensitivity analysis. For example, with Gemma:
 
 ```sh
 torq-export-model gemma3 \
@@ -121,20 +120,19 @@ torq-quantize-model weights -i transformer.onnx -o transformer_int8_dql.onnx --b
 # int4 (signed [-8,7], block_size 32)
 torq-quantize-model weights -i transformer.onnx -o transformer_int4_dql.onnx --bits 4
 
-# Dequantized bf16 (quant error baked in, single bf16 model ready to compile).
-# Scales are truncated to bf16 BEFORE dequant so weights match runtime compute.
-torq-quantize-model weights -i transformer.onnx -o transformer_int8_bf16.onnx \
+# Dequantized fp32 (quantization error baked in using scales rounded through bf16).
+torq-quantize-model weights -i transformer.onnx -o transformer_int8_dequantized.onnx \
     --bits 8 --dequantize-weights
 
 # Keep the lm_head at full precision
 torq-quantize-model weights -i transformer.onnx -o out.onnx --bits 4 --skip-layers lm_head
 ```
 
-Output modes: `--bits N` → DQL model; `--bits N --dequantize-weights` → dequantized bf16 model; `--bits 16` → pure fp32→bf16 (no quantization).
+Output modes: `--bits N` → DQL model; `--bits N --dequantize-weights` → model with dequantized fp32 weights. Compile with `--torq-convert-dtypes` for bf16.
 
 ### 3. Per-layer sensitivity → mixed int8/int4 config (optional)
 
-`analyze` measures each MatMul's quantization impact (KL divergence vs fp32) and writes a per-layer quantization config. It needs the `token_embeddings.npy` (and `token_id_lut.npy` for trimmed-vocab models) from the export:
+`analyze` measures each MatMul's quantization impact (KL divergence vs fp32) and writes a per-layer quantization config. It needs the `token_embeddings.npy` (and `token_id_lut.npy` for trimmed-vocab models) from the FP32 ONNX export directory. In the current config format, set a layer entry to `null` to leave its weights unquantized. Replace legacy entries such as `"lm_head": {"bits": 16}` with `"lm_head": null`.
 
 ```sh
 torq-quantize-model analyze weights -i transformer.onnx -o sensitivity.json \
@@ -143,19 +141,19 @@ torq-quantize-model analyze weights -i transformer.onnx -o sensitivity.json \
     --token-lut token_id_lut.npy \
     --bits 4 8
 
-# then quantize from the config (mixed precision), dequantized to bf16
-torq-quantize-model weights -i transformer.onnx -o transformer_mixed_bf16.onnx \
+# then quantize from the config (mixed precision), dequantized to fp32
+torq-quantize-model weights -i transformer.onnx -o transformer_mixed_dequantized.onnx \
     --config quant_config.json --dequantize-weights
 ```
 
 ### 4. Compile the quantized model
 
-For a standalone compile (outside the pipeline), both DQL and dequantized-bf16 outputs are directly importable by IREE.
+For a standalone compile (outside the pipeline), both DQL and dequantized outputs are directly importable by IREE.
 
 The [compile helper](#compiler-setup-and-flags) loads the validated flags recorded in the export directory:
 
 ```sh
-python -m torq.utils.compile transformer_mixed_bf16.onnx -o transformer.vmfb
+python -m torq.utils.compile transformer_mixed_dequantized.onnx -o transformer.vmfb
 ```
 
 In a torq-compiler-only environment (no torq-tools), invoke `torq-compile` with each flag from `compile_flags.json` in the export dir.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright © 2025 Synaptics Incorporated.
-"""Build a static, Torq-compilable bf16 LFM2-VL vision encoder.
+"""Build a static, Torq-compilable LFM2-VL vision encoder.
 
 Transforms the dynamic HF vision_encoder.onnx into a single-resolution static
 graph the SL2610 can compile:
@@ -17,8 +17,8 @@ graph the SL2610 can compile:
      operand would give a tiled binding a non-constant byte offset, so we
      materialize to keep every binding offset constant.
 
-Outputs <out_prefix>.onnx (fp32) and <out_prefix>_bf16.onnx, and validates the
-fp32 result against the original encoder.
+Outputs <out_prefix>.onnx (fp32) and validates the
+result against the original encoder.
 
     python scripts/build_vision_encoder_static.py [--patches 1024 --grid 32 32]
 """
@@ -27,8 +27,6 @@ import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 import onnxruntime as ort
-
-from torq.lab.model_tools.dtype_conversion.onnx import convert_model
 
 from .export import LiquidModelExporter as L
 
@@ -298,9 +296,9 @@ def build_static_vision_encoder(
     split_matmul=0,
     validate=True,
 ):
-    """Build a static, single-resolution, Torq-compilable bf16 vision encoder
+    """Build a static, single-resolution, Torq-compilable vision encoder
     from the dynamic ``src`` ONNX. Writes ``<out_prefix>.onnx`` (fp32) and
-    ``<out_prefix>_bf16.onnx``; returns the bf16 path.
+    returns the path to the static fp32 graph.
 
     ``patches``/``grid`` select the resolution — see :data:`VISION_RES`
     (256-res -> 256/(16,16) -> 64 tokens; 128-res -> 64/(8,8) -> 16 tokens)."""
@@ -389,9 +387,7 @@ def build_static_vision_encoder(
         mm_ = min(len(ref), len(out))
         print(f"validate vs original: out {out.shape}  max abs diff {np.abs(ref[:mm_] - out[:mm_]).max():.5f}")
 
-    convert_model(out_prefix + ".onnx", out_prefix + "_bf16.onnx", "bf16", convert_io=True)
-    print("bf16 saved:", out_prefix + "_bf16.onnx")
-    return out_prefix + "_bf16.onnx"
+    return out_prefix + ".onnx"
 
 
 def main():

@@ -11,7 +11,7 @@ torq_tools_dir=$(readlink -f torq-tools)
 
 ### Compiler dependency
 
-`torq-tools` depends on the Torq compiler Python package (`torq-compiler>=2.3.0`): the model exporters use it for ONNX dtype conversion, dynamic quantization, and the `.onnx`/`.tflite` -> MLIR -> VMFB compilation flow, and the generic model tools (`torq-convert-dtype`, `torq-quantize-model`, `torq-convert-static`). A pip install of `torq-tools` brings it in automatically; If you use torq-tools from a source checkout or submodule without installing it, install `torq-compiler` into the same environment.
+`torq-tools` depends on the Torq compiler Python package (`torq-compiler`): the model exporters use it for dynamic quantization and the `.onnx`/`.tflite` -> MLIR -> VMFB compilation flow, and the generic model tools (`torq-quantize-model`, `torq-convert-static`). A pip install of `torq-tools` brings it in automatically; If you use torq-tools from a source checkout or submodule without installing it, install `torq-compiler` into the same environment.
 
 Please see the [documentation](https://synaptics-torq.github.io/torq-compiler/v/latest/user-manual/getting_started.html#quickstart) on installing the compiler Python package.
 
@@ -100,7 +100,7 @@ Composes the `CollapseUnrolledConcat` and `FoldConvBatchNorm` graph edits with O
 it collapses per-element unrolled stack/unbind Concats back into their source tensor,
 evaluates all-constant subgraphs (positional-embedding builders, constant weight prep, ...) into initializers,
 and folds exported eval-mode BatchNorm (`Conv -> Mul -> Add`) into the conv weights.
-Run it on fp32 graphs, before dtype conversion.
+Run it on fp32 graphs before compilation.
 ```bash
 torq-cleanup-model onnx model_fp32.onnx -o model_clean.onnx --verify
 ```
@@ -110,7 +110,7 @@ and the graph edits are also usable on their own via `--apply-graph-edit` on any
 Constants larger than `--fold-size-threshold` bytes (default 16 MiB) are not folded, so folding
 can't blow up a model by materializing e.g. a transposed lm_head matrix.
 The pipeline is idempotent and fails safe, so every model exporter also runs it on each exported
-component by default (before dtype conversion); opt out with `--no-onnx-cleanup`.
+component by default; opt out with `--no-onnx-cleanup`.
 #### Benchmark quantized models
 Run a quantized (VMFB or ONNX) Gemma3 model over a standard question set and compare two runs (throughput, time-to-first-token, answers):
 ```bash
@@ -162,13 +162,10 @@ python -m src.torq.models.moonshine_streaming.infer apostle.wav \
 ```
 
 ### CLI usage
-If `torq-tools` was installed as a Python package, its tools are exposed as CLI commands; the generic model tools (`torq-convert-dtype`, `torq-quantize-model`, `torq-convert-static`) are provided by the `torq-compiler` dependency and are available in the same environment.
+If `torq-tools` was installed as a Python package, its tools are exposed as CLI commands; the generic model tools (`torq-quantize-model`, `torq-convert-static`) are provided by the `torq-compiler` dependency and are available in the same environment.
 ```bash
 # clean up exported artifacts
 torq-cleanup-model onnx model_fp32.onnx -o model_clean.onnx --verify
-
-# convert to bf16 (torq-compiler)
-torq-convert-dtype onnx -d bf16 -i model_fp32.onnx -o model_bf16.onnx
 
 # quantize weights (torq-compiler)
 torq-quantize-model weights analyze -i model_fp32.onnx -o sensitivity.json --config-output quant_config.json --embeddings token_embeddings.npy
@@ -188,9 +185,8 @@ torq-infer-model moonshine_streaming apostle.wav -m models/moonshine_streaming_s
 ### Using in code
 You can import and use the same tools programmatically through the torq namespace:
 ```python
->>> from torq.lab.model_tools.dtype_conversion.onnx import convert_model
 >>> from torq.models.moonshine.export import MoonshineModelExporter
 >>> exporter = MoonshineModelExporter(...)
 >>> exporter.export_onnx()
->>> convert_model(...)
+>>> exporter.export_torq()
 ```

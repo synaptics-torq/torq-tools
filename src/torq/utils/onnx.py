@@ -59,7 +59,6 @@ def add_onnx_args(
     *,
     model_dtypes: list[str] | None = None,
     dynamic_quantize: bool = True,
-    convert_dtypes: bool = False,
     allow_no_opt: bool = True,
     allow_no_cleanup: bool = True,
     extract_embeddings: bool = False,
@@ -114,7 +113,7 @@ def add_onnx_args(
             default=False,
             help="Skip the torq.model_export.cleanup pipeline (collapse unrolled "
                  "Concats, fold constants, fold Conv+BatchNorm) that runs on each "
-                 "exported component before dtype conversion",
+                 "exported component before compilation",
         )
     group.add_argument(
         "--split-weights",
@@ -170,19 +169,6 @@ def add_onnx_args(
             help="Also run a per-node quantization-sensitivity report (one quantize+inference "
             "pass per candidate node; slow on large models). A fast whole-model summary "
             "always runs regardless of this flag.",
-        )
-    if convert_dtypes:
-        group.add_argument(
-            "--convert-dtypes",
-            action="store_true",
-            default=False,
-            help="Convert the exported model to the dtypes Torq supports (float -> bf16, int64 -> int32)"
-        )
-        group.add_argument(
-            "--preserve-io-dtypes",
-            action="store_true",
-            default=False,
-            help="Preserve model input/output dtypes by adding runtime casts"
         )
     if extract_embeddings:
         group.add_argument(

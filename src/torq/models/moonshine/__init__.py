@@ -46,7 +46,6 @@ def add_moonshine_export_args(parser: argparse.ArgumentParser):
     add_onnx_args(
         parser,
         model_dtypes=ONNX_DTYPES + OPTIMUM_DTYPES,
-        convert_dtypes=True,
         allow_no_opt=False,
         extract_embeddings=True,
         dynamic_models=True,

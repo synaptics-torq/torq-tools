@@ -47,7 +47,7 @@ HuggingFace (google/gemma-3-*)
   → Optimum ONNX export (fp32)
   → make static (fixed KV cache, seq_len = --max-gen-tokens, default 256)
   → post-static patches (fuse ops, combine KV I/O, optional vocab trim / lm-head split)
-  → weight quantization (default int4, GPTQ for 270m instruct) and conversion to bf16
+  → weight quantization (default int4, GPTQ for 270m instruct) with fp32 ONNX scales
   → compile to VMFB (IREE + Torq backend, stream-schedule prefetch)
 ```
 
@@ -91,7 +91,6 @@ The selected variant emits separate `transformer.vmfb` and `transformer_prefill.
 models/<repo>/export/<full|trim>/<unified|split_lm_head>/
     <dtype>/static/model.onnx           ← fp32 static ONNX (quantization input)
     quantized/static/model.onnx         ← DQL model (--weight-quantization, the default, or --dynamic-quantize)
-    converted/static/model.onnx         ← bf16 model (--weight-quantization none --convert-dtypes)
     …/static/token_embeddings.npy       ← with --extract-embeddings
     …/static/token_id_lut.npy           ← with --trim-vocab
     <variant>/static/compiled/model.vmfb ← compiled VMFB

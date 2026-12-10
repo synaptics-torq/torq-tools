@@ -5,12 +5,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from torq.models.liquid.export import LiquidModelExporter
 from torq.models.liquid.export_vl import (
     DECODER,
     DECODER_PREFILL,
+    VISION,
     LiquidVLModelExporter,
 )
 
@@ -102,7 +103,6 @@ class LiquidExporterTests(unittest.TestCase):
         exporter = LiquidModelExporter.__new__(LiquidModelExporter)
         exporter._onnx_dir = source_dir
         exporter._split_lm_head = False
-        exporter._simulate_bf16 = False
         exporter._patch_static_model = Mock()
 
         exporter.apply_post_static_patches(model_path, "model")
@@ -282,7 +282,6 @@ class LiquidSplitLMHeadTests(unittest.TestCase):
             exporter._onnx_export_dtype = TensorProto.FLOAT
             exporter._split_weights = False
             exporter._split_lm_head = True
-            exporter._simulate_bf16 = False
             exporter._onnx_dir = source_dir
             exporter._export_paths = {"model": model_path, "model_prefill": prefill_path}
             exporter._patch_static_model = Mock()
@@ -326,7 +325,6 @@ class LiquidVLSplitLMHeadTests(unittest.TestCase):
             _onnx_export_dtype=TensorProto.FLOAT,
             _split_weights=False,
             _split_lm_head=True,
-            _simulate_bf16=False,
         )
         defaults.update(attrs)
         for name, value in defaults.items():
@@ -340,23 +338,38 @@ class LiquidVLSplitLMHeadTests(unittest.TestCase):
         exporter._onnx_source_dir = source_dir
         exporter._model_dtype = "fp32"
         exporter._static_models = True
-        exporter._convert_dtypes = True
+        exporter._dynamic_quantize = False
 
         exporter._split_lm_head = False
-        _, unified_export_dir, unified_quant_dir, unified_convert_dir, unified_torq_dir = exporter._setup_dirs()
+        _, unified_export_dir, unified_quant_dir, unified_torq_dir = exporter._setup_dirs()
         exporter._split_lm_head = True
-        _, split_export_dir, split_quant_dir, split_convert_dir, split_torq_dir = exporter._setup_dirs()
+        _, split_export_dir, split_quant_dir, split_torq_dir = exporter._setup_dirs()
 
         for a, b in (
             (unified_export_dir, split_export_dir),
             (unified_quant_dir, split_quant_dir),
-            (unified_convert_dir, split_convert_dir),
             (unified_torq_dir, split_torq_dir),
         ):
             self.assertNotEqual(a, b)
         self.assertIn("unified", unified_export_dir.parts)
         self.assertIn("split_lm_head", split_export_dir.parts)
         self.assertIn("split_lm_head", split_torq_dir.parts)
+
+    def test_export_onnx_builds_special_components(self):
+        vision = self.tmp / "vision_encoder.onnx"
+        exporter = self._vl_exporter(
+            _vision_res=128,
+            _image_decoder_parts=2,
+            _export_paths={VISION: vision},
+            _make_static_vision=Mock(),
+            _make_image_decoder_parts=Mock(),
+        )
+        with patch.object(LiquidModelExporter, "export_onnx") as export_onnx:
+            exporter.export_onnx(validate=False, cleanup=False)
+
+        export_onnx.assert_called_once_with(validate=False, cleanup=False)
+        exporter._make_static_vision.assert_called_once_with(str(vision))
+        exporter._make_image_decoder_parts.assert_called_once_with()
 
     def test_apply_post_static_patches_splits_decoder(self):
         import onnx
@@ -425,7 +438,6 @@ class LiquidVLRuntimeAssetTests(unittest.TestCase):
             _config_dict=_CONFIG,
             _conv_L_cache=_CONFIG.get("conv_L_cache", 3),
             _split_lm_head=False,
-            _simulate_bf16=False,
             _compile_vision=False,
             _vision_res=None,
         )

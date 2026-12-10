@@ -19,9 +19,6 @@ import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 from onnxruntime.transformers.optimizer import optimize_model
-from torq.lab.model_tools.dtype_conversion.onnx import (
-    convert_model
-)
 from torq.lab.quantization.onnx.weights import WeightQuantizer
 from torq.lab.quantization.onnx.dynamic import (
     analyze_dynamic_quantization,
@@ -109,7 +106,6 @@ class OnnxModelExporterBase(ABC):
         *,
         show_model_info: bool = False,
         dynamic_quantize: bool = False,
-        convert_dtypes: bool = False,
         opt_configs: Mapping[str, ORTOptimizerConfig] | None = None,
         skip_export: list[str] | None = None,
         split_weights: bool = False,
@@ -123,7 +119,6 @@ class OnnxModelExporterBase(ABC):
         self._static_models = static_models
         self._show_model_info = show_model_info
         self._dynamic_quantize = dynamic_quantize
-        self._convert_dtypes = convert_dtypes
         self._opt_configs = opt_configs
         try:
             self._onnx_export_dtype = FP_EXPORT_DTYPE_MAPPING.get(self._model_dtype, onnx.TensorProto.FLOAT)
@@ -142,7 +137,6 @@ class OnnxModelExporterBase(ABC):
         self._onnx_dir: Path | None = None
         self._export_dir: Path | None = None
         self._quantize_dir: Path | None = None
-        self._convert_dir: Path | None = None
         self._torq_dir: Path | None = None
         self._export_paths: dict[str, Path] = {}
         self._components: dict[str, onnx.ModelProto] = {}
@@ -157,7 +151,7 @@ class OnnxModelExporterBase(ABC):
         """
         if self._prepared:
             return
-        self._onnx_dir, self._export_dir, self._quantize_dir, self._convert_dir, self._torq_dir = self._setup_dirs()
+        self._onnx_dir, self._export_dir, self._quantize_dir, self._torq_dir = self._setup_dirs()
         self._components = self._load_onnx()
         self._prepared = True
 
@@ -316,15 +310,14 @@ class OnnxModelExporterBase(ABC):
 
     @abstractmethod
     def _setup_dirs(self) -> list[Path]:
-        """Return ``(onnx_dir, export_dir, quantize_dir, convert_dir, torq_dir)``.
+        """Return ``(onnx_dir, export_dir, quantize_dir, torq_dir)``.
 
-        ``export_dir`` / ``quantize_dir`` / ``convert_dir`` are the per-variant
-        trees (base dtype, quantized, converted); each is self-contained
+        ``export_dir`` and ``quantize_dir`` are the base and quantized
+        variants. Each is self-contained
         (ONNX components + runtime assets) so it can be deployed as-is.
 
         ``torq_dir`` is the ``compiled/`` subdirectory of the variant that is
-        actually compiled (``convert_dir`` when ``convert_dtypes``, else
-        ``quantize_dir`` when ``dynamic_quantize``, else ``export_dir``): the
+        actually compiled. The
         vmfbs + MLIR live right next to their source ONNX, and since every
         pipeline step wipes its own destination dir up front, regenerating a
         variant's ONNX always removes its stale compiled artifacts.
@@ -457,14 +450,14 @@ class OnnxModelExporterBase(ABC):
         self._prepare()
         # Reset the export dir here rather than in __init__ so that constructing
         # an exporter (e.g. to render --view-graph-edits) never destroys a
-        # previous export's artifacts. Mirrors convert_models/export_torq.
+        # previous export's artifacts.
         if self._export_dir.exists():
             if self._torq_dir == self._export_dir / "compiled":
                 # This run compiles the base variant: wipe the whole dir so the
                 # regenerated ONNX drops its stale compiled/ artifacts.
                 shutil.rmtree(self._export_dir, ignore_errors=True)
             else:
-                # A quantized/convert run only regenerates the base-dtype ONNX as its
+                # A quantized run only regenerates the base-dtype ONNX as its
                 # input and compiles elsewhere: keep the base variant's own
                 # compiled/ from an earlier plain run, wipe everything else.
                 for child in self._export_dir.iterdir():
@@ -646,51 +639,6 @@ class OnnxModelExporterBase(ABC):
         # result orphans the intermediate external data.
         quantized_model_path.with_name(quantized_model_path.name + ".data").unlink(missing_ok=True)
 
-    def convert_models(
-        self,
-        convert_dir: str | os.PathLike | None = None,
-        preserve_io: bool = False,
-        skip: list[str] | None = None,
-        external_data: list[tuple[str | os.PathLike, np.dtype]] = None
-    ):
-        if not self._convert_dtypes:
-            self._logger.warning("Skipping conversion as convert_dtypes==False")
-            return
-        self._prepare()
-        self._convert_dir = Path(convert_dir or self._convert_dir)
-        skip = skip or []
-        external_data = external_data or []
-        if self._convert_dir.exists():
-            shutil.rmtree(self._convert_dir, ignore_errors=True)
-        self._convert_dir.mkdir(parents=True, exist_ok=True)
-        for root in sorted({Path(path).parent for path in self._export_paths.values()}):
-            self._copy_runtime_assets(self._convert_dir, root)
-        self._write_compile_flags_snapshot(self._convert_dir)
-        for comp, model_path in self._export_paths.items():
-            if comp in skip:
-                self._export_paths[comp] = Path(shutil.copy2(model_path, self._convert_dir))
-                self._copy_external_data(model_path, self._export_paths[comp])
-                continue
-            self._logger.info("(ONNX-convert) Converting model '%s' to dtype bf16...", str(model_path))
-            converted_model_path = self._convert_dir / model_path.name
-            convert_model(model_path, converted_model_path, "bf16", convert_io=not preserve_io)
-            self._logger.info("(ONNX-convert) Successfully converted model to dtype bf16 @ '%s'", str(converted_model_path))
-            self._logger.info("(ONNX-convert) Converting model '%s' to dtype int32...", str(model_path))
-            convert_model(converted_model_path, converted_model_path, "int32", convert_io=not preserve_io)
-            self._logger.info("(ONNX-convert) Successfully converted model to dtype int32 @ '%s'", str(converted_model_path))
-            self._export_paths[comp] = converted_model_path
-            self._logger.debug("(ONNX-convert) Update %s model path to '%s'", comp, str(converted_model_path))
-        for (data_orig_npy, target_dtype) in external_data:
-            data_orig_npy = Path(data_orig_npy)
-            if not data_orig_npy.exists() or data_orig_npy.suffix != ".npy":
-                self._logger.warning("(ONNX-convert) Skipping dtype conversion of invalid external data file '%s'", str(data_orig_npy))
-                continue
-            data_orig: np.ndarray = np.load(data_orig_npy)
-            data_converted = data_orig.astype(target_dtype)
-            data_converted_npy = self._convert_dir / data_orig_npy.name
-            np.save(data_converted_npy, data_converted)
-            self._logger.debug("(ONNX-convert) Saved converted external data to '%s'", str(data_converted_npy))
-
     def export_torq(
         self,
         torq_export_dir: str | os.PathLike | None = None,
@@ -708,7 +656,7 @@ class OnnxModelExporterBase(ABC):
         # duplicates; the run-derived extras (NSS program-space budget for
         # batched prefill) are appended unless the user already set one.
         user_args = list(torq_compile_args or [])
-        quantized = self._dynamic_quantize and not self._convert_dtypes
+        quantized = self._dynamic_quantize
         torq_compile_args = self._model_compile_flags(quantized=quantized, compiler_path=compiler_path) + user_args
         if "--torq-max-nss-programs-size" not in torq_compile_args:
             torq_compile_args += self._auto_torq_compile_extras()
@@ -745,11 +693,7 @@ class OnnxModelExporterBase(ABC):
             for comp, onnx_path in self._export_paths.items()
             if comp not in skip
         }
-        if "--torq-convert-io-dtype" in (torq_compile_args or []):
-            self._stage_runtime_dtype_artefacts(roots)
-        else:
-            for root in sorted(roots):
-                self._copy_runtime_assets(self._torq_dir, root)
+        self._stage_compiled_assets(roots, torq_compile_args)
         self._name_trimmed_lm_head(
             *{Path(p).parent for c, p in self._export_paths.items() if c not in skip}
         )

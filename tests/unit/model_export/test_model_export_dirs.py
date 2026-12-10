@@ -205,16 +205,3 @@ def test_dynamic_quantize_models_copies_runtime_assets_from_export_dir(tmp_path)
     quantize_dir = tmp_path / "quantize"
     assert (quantize_dir / "config.json").read_text() == "{}"
     assert (quantize_dir / "extra_data.npy").read_bytes() == b"npy-bytes"
-
-
-def test_convert_models_skip_list_updates_export_paths(tmp_path):
-    """A skipped component is copied into convert_dir; later stages (e.g. export_torq) must pick up that copy, not the stale pre-conversion path."""
-    exporter = StubExporter(tmp_path, {"model": _identity_model()}, convert_dtypes=True)
-    exporter.export_onnx(validate=False)
-    original_bytes = (tmp_path / "export" / "model.onnx").read_bytes()
-
-    exporter.convert_models(skip=["model"])
-
-    converted_path = tmp_path / "convert" / "model.onnx"
-    assert converted_path.read_bytes() == original_bytes
-    assert exporter._export_paths["model"] == converted_path

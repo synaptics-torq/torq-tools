@@ -200,7 +200,7 @@ class QwenModelExporter(OnnxModelExporterBase):
             / ("static" if self._static_models else "dynamic")
         )
 
-        return onnx_dir, export_dir, quantize_dir, None, torq_dir
+        return onnx_dir, export_dir, quantize_dir, torq_dir
 
     def _load_onnx(self) -> dict[str, onnx.ModelProto]:
         model_path = self._onnx_dir / "model.onnx"

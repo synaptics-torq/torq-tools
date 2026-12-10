@@ -47,8 +47,8 @@ def add_gemma3_export_args(parser: argparse.ArgumentParser):
         "--weight-quantization",
         choices=["int4", "int8", "none"],
         default="int4",
-        help="Quantize the MatMul weights to INT4 or INT8 in blocks of 32; the activations "
-             "stay bf16 (W4A16 / W8A16). 'none' keeps the float weights. --dynamic-quantize "
+        help="Quantize the MatMul weights to INT4 or INT8 in blocks of 32. The compiled activations "
+             "use bf16 (W4A16 / W8A16). 'none' keeps the float weights. --dynamic-quantize "
              "turns it off (default: %(default)s)"
     )
     parser.add_argument(
@@ -77,7 +77,6 @@ def add_gemma3_export_args(parser: argparse.ArgumentParser):
     add_onnx_args(
         parser,
         dynamic_quantize=True,
-        convert_dtypes=True,
         allow_no_opt=False,
         extract_embeddings=True,
         dynamic_models=True,

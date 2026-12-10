@@ -37,7 +37,7 @@ def test_runtime_assets_survive_all_export_stages(tmp_path, monkeypatch, static,
     (source / "nested.json").mkdir()
     np.save(source / "token_embeddings.npy", np.ones((2, 4), dtype=np.float32))
     np.save(source / "token_id_lut.npy", np.arange(2, dtype=np.int64))
-    exporter = StubExporter(tmp_path, {"model": model}, dynamic_quantize=True, convert_dtypes=True)
+    exporter = StubExporter(tmp_path, {"model": model}, dynamic_quantize=True)
     exporter._static_models = static
     monkeypatch.setattr(exporter, "make_static", lambda: None)
 
@@ -48,14 +48,12 @@ def test_runtime_assets_survive_all_export_stages(tmp_path, monkeypatch, static,
     monkeypatch.setattr(me, "export_torq", lambda *args, **kwargs: None)
     exporter.export_onnx(validate=False)
     exporter.dynamic_quantize_models(skip=["model"])
-    exporter.convert_models(
-        skip=["model"],
-        external_data=[(tmp_path / "quantize" / "token_embeddings.npy", np.dtype(ml_dtypes.bfloat16))],
-    )
-    flags = ["--torq-convert-io-dtype"] if convert_io else []
+    flags = ["--torq-convert-io-dtype=1"]
+    if not convert_io:
+        flags.append("--torq-convert-io-dtype=false")
     exporter.export_torq(torq_compile_args=flags)
 
-    for directory in (tmp_path / "export", tmp_path / "quantize", tmp_path / "convert", tmp_path / "convert/compiled"):
+    for directory in (tmp_path / "export", tmp_path / "quantize", tmp_path / "quantize/compiled"):
         for name in ASSETS:
             assert (directory / name).read_text() == name
         assert not (directory / "weights.safetensors").exists()
@@ -65,10 +63,10 @@ def test_runtime_assets_survive_all_export_stages(tmp_path, monkeypatch, static,
             assert not (directory / "compile_flags.json").exists()
         else:
             assert (directory / "compile_flags.json").read_text() == directory.name
-    # The source float table must not overwrite the converted table at compilation.
     expected = tmp_path / "expected.npy"
-    np.save(expected, np.ones((2, 4), dtype=ml_dtypes.bfloat16))
-    assert (tmp_path / "convert/compiled/token_embeddings.npy").read_bytes() == expected.read_bytes()
+    dtype = ml_dtypes.bfloat16 if convert_io else np.float32
+    np.save(expected, np.ones((2, 4), dtype=dtype))
+    assert (tmp_path / "quantize/compiled/token_embeddings.npy").read_bytes() == expected.read_bytes()
 
 
 def test_copy_runtime_assets_can_skip_tables_and_copy_to_itself(tmp_path):

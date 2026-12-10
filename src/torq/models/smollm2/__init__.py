@@ -26,7 +26,6 @@ def add_smollm2_export_args(parser: argparse.ArgumentParser):
     )
     add_onnx_args(
         parser,
-        convert_dtypes=["bf16", "fp16"],
         allow_no_opt=False,
         extract_embeddings=True,
         dynamic_models=True,

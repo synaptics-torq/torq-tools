@@ -40,16 +40,9 @@ def add_liquid_export_args(parser: argparse.ArgumentParser):
     )
     add_onnx_args(
         parser,
-        convert_dtypes=["bf16", "fp16"],
         allow_no_opt=False,
         extract_embeddings=True,
         dynamic_models=True,
-    )
-    parser.add_argument(
-        "--simulate-bf16",
-        action="store_true",
-        default=False,
-        help="Simulate bf16 inference by sandwiching each op with fp32→bf16→fp32 casts (for measuring quantization impact)",
     )
     parser.add_argument(
         "--keep-conv1d",
@@ -82,7 +75,6 @@ def add_liquid_vl_export_args(parser: argparse.ArgumentParser):
     )
     add_onnx_args(
         parser,
-        convert_dtypes=["bf16", "fp16"],
         allow_no_opt=False,
         dynamic_models=True,
     )
@@ -120,12 +112,6 @@ def add_liquid_vl_export_args(parser: argparse.ArgumentParser):
             "Runs all 64 image tokens through the decoder in one shot for lower "
             "TTFT."
         ),
-    )
-    parser.add_argument(
-        "--simulate-bf16",
-        action="store_true",
-        default=False,
-        help="Simulate bf16 inference by sandwiching each op with fp32→bf16→fp32 casts",
     )
     parser.add_argument(
         "--keep-conv1d",

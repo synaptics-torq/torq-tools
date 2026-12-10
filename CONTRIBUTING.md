@@ -86,7 +86,7 @@ For bug fixes, it is helpful to add the failing test first. A small graph that r
 
 Common user-facing flags, compiler setup, cache conventions and standalone quantization recipes live in the [shared model export guide](src/torq/models/README.md). Keep model READMEs focused on model-specific defaults, recipes and limitations; link to shared instructions instead of duplicating them. Public READMEs should explain supported workflows and actionable limitations; keep implementation history, experiment logs and speculative debugging notes out of them.
 
-Model exporters live under `src/torq/models/<model>/` and usually extend `OnnxModelExporterBase` from `src/torq/model_export/onnx.py`. A complete exporter normally handles source model loading, static conversion, post-static graph patches, validation, dtype conversion, and optional Torq export.
+Model exporters live under `src/torq/models/<model>/` and usually extend `OnnxModelExporterBase` from `src/torq/model_export/onnx.py`. A complete exporter normally handles source model loading, static conversion, post-static graph patches, validation, and optional Torq compilation.
 
 The existing model directories use this layout:
 
@@ -101,9 +101,9 @@ Static exports compare decode logits against the source model, teacher-forced pa
 
 Architecture-compatible checkpoints should share an exporter. FunctionGemma uses `torq-export-model gemma3 --functiongemma`, with optional source overrides, rather than a separate model package. Its validation supplies tool definitions through `runner_kwargs` and a tool prompt through `prompts`; `max_inp_len` covers the complete prompt independently of the prefill chunk size. Never reuse a quantized checkpoint from another source model.
 
-Each exported variant must carry its runtime sidecars so its directory can be staged independently. The shared ONNX exporter copies JSON metadata, Jinja templates, tokenizer model/vocabulary files, and NumPy tables through export, quantization, conversion, and compilation with `_copy_runtime_assets()`. Keep stage-specific `compile_flags.json` snapshots separate. Copy tables before dtype conversion so converted tables win; compilation preserves their dtype unless `--torq-convert-io-dtype` requests runtime dtype conversion.
+Each exported variant must carry its runtime sidecars so its directory can be staged independently. The shared ONNX exporter copies JSON metadata, Jinja templates, tokenizer model/vocabulary files, and NumPy tables through export, quantization, and compilation with `_copy_runtime_assets()`. Keep stage-specific `compile_flags.json` snapshots separate. Compilation stages runtime tables in the dtype requested by `--torq-convert-io-dtype`.
 
-Rotary decoders must apply `PrecomputeRotaryTables` (with the static capacity) in their post-static patches, before dtype conversion. bf16 holds integers exactly only up to 256 and rounds the rotary angle, so `Sin`/`Cos` computed from `position_ids` lose their phase at longer contexts. The edit splits each position into high and low digits, selects cos/sin of both partial angles from small fp64 tables with one-hot MatMuls (exact in bf16), and combines them with the angle-addition identities. Weight quantizers must skip the table MatMuls (`PrecomputeRotaryTables.TABLE_NAME`). Capacities up to 256 keep their original graphs. Exports from transformers older than 4.45 instead gather rows of a per-layer cos/sin cache; `ReplaceLegacyRotaryCache` turns those into one-hot MatMuls over a static table, and quantizers skip them by `ReplaceLegacyRotaryCache.TABLE_NAME`.
+Rotary decoders must apply `PrecomputeRotaryTables` (with the static capacity) in their post-static patches. bf16 holds integers exactly only up to 256 and rounds the rotary angle, so `Sin`/`Cos` computed from `position_ids` lose their phase at longer contexts. The edit splits each position into high and low digits, selects cos/sin of both partial angles from small fp64 tables with one-hot MatMuls (exact in bf16), and combines them with the angle-addition identities. Weight quantizers must skip the table MatMuls (`PrecomputeRotaryTables.TABLE_NAME`). Capacities up to 256 keep their original graphs. Exports from transformers older than 4.45 instead gather rows of a per-layer cos/sin cache; `ReplaceLegacyRotaryCache` turns those into one-hot MatMuls over a static table, and quantizers skip them by `ReplaceLegacyRotaryCache.TABLE_NAME`.
 
 Exporter options should represent useful deployment choices. Keep host embedding extraction and LM-head splitting optional: embedding lookup in the compiled model saves host memory at a performance cost, and a unified decoder remains valid with slower prefill. Let the compiler handle implicit broadcasting, integer-to-bf16 casts and LM-head tiling rather than adding exporter workaround switches. Moonshine exports use separate KV tensors and fold encoder-cache generation into the encoder.
 
@@ -120,13 +120,13 @@ python -m torq.models.<model>.export --skip-torq
 torq-export-model <model> --skip-torq
 ```
 
-The compiler converts dtypes for the standard exports: each model's validated flags in `compile_flags.json` include `--torq-convert-dtypes`, so exporter-side `--convert-dtypes` is not needed. If the change affects Torq compilation, also run the exporter without `--skip-torq` with `torq-compiler` installed, or point the run at a compiler with `TORQ_COMPILER_PATH` / `--compiler-path`.
+The compiler converts dtypes for the standard exports: each model's validated flags in `compile_flags.json` include `--torq-convert-dtypes`. If the change affects Torq compilation, also run the exporter without `--skip-torq` with `torq-compiler` installed, or point the run at a compiler with `TORQ_COMPILER_PATH` / `--compiler-path`.
 
 ### Graph Edit Harness
 
 Exporters declare their default graph edits *declaratively* rather than calling editor methods imperatively. Each exporter overrides `graph_edit_blocks()` (on `OnnxModelExporterBase`) to return an ordered `dict[str, list[EditSpec]]`, where each block is a contiguous run of edits applied to one component/graph. An `EditSpec` is just an edit's registered name (its `OnnxGraphEdit` class name) plus positional constructor args. Args that are only known at export time (e.g. a `cur_len` tensor) are written as `ctx("name")` placeholders and resolved from a context mapping passed to `OnnxGraphEditor.apply_specs(specs, harness, context)`.
 
-Inside `make_static` / post-static patches, replace imperative edit calls with `editor.apply_specs(self.graph_edit_blocks()[block], self._harness, context)`. Non-edit editor operations (IO fixing, KV combining, input reordering, `to_onnx`) stay imperative and simply bracket the `apply_specs` calls. Include edits applied after dtype conversion as well; Qwen declares its rotary Slice-to-Split rewrite in a separate conversion block. Use context placeholders for output paths and vocabulary arrays so viewing the plan does not require loading the graph or generating runtime assets.
+Inside `make_static` / post-static patches, replace imperative edit calls with `editor.apply_specs(self.graph_edit_blocks()[block], self._harness, context)`. Non-edit editor operations (IO fixing, KV combining, input reordering, `to_onnx`) stay imperative and simply bracket the `apply_specs` calls. Use context placeholders for output paths and vocabulary arrays so viewing the plan does not require loading the graph or generating runtime assets.
 
 This wires up the shared CLI flags automatically once you call `add_graph_edit_harness_args(parser)` and, in `export_<model>_from_args`, `exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))` plus the `--view-graph-edits` short-circuit:
 
@@ -137,7 +137,7 @@ if args.view_graph_edits:
     return
 ```
 
-The view path must return before export, dtype conversion, compilation, or quantization-checkpoint downloads. When migrating an imperative exporter, compare before/after per-edit dumps on the same source and compare final initializer values and runtime tables separately.
+The view path must return before export, compilation, or quantization-checkpoint downloads. When migrating an imperative exporter, compare before/after per-edit dumps on the same source and compare final initializer values and runtime tables separately.
 
 Users then get `--apply-graph-edit NAME[:ARGS]` (repeatable, YAML args), `--apply-graph-edits-from-file FILE`, their `--exclude-graph-edit` / `--exclude-graph-edits-from-file` counterparts, and `--view-graph-edits`. Precedence when merging is flags > file > defaults: an overriding edit keeps the default's position, brand-new edits are appended (once per editor instance), and excluded edits are removed last.
 
@@ -148,7 +148,7 @@ The harness core and registry live in `src/torq/graph_edit/harness.py`; add unit
 
 ## Tools and Utilities
 
-Standalone tools live next to the domain they serve: ONNX cleanup under `src/torq/model_export/`, model benchmarking under `src/torq/utils/benchmark/`. Shared helpers live under `src/torq/utils/`. Generic model-workflow tools (ONNX dtype conversion, ONNX quantization, TFLite static-shape conversion) ship in the `torq-compiler` package (`torq.lab`).
+Standalone tools live next to the domain they serve: ONNX cleanup under `src/torq/model_export/`, model benchmarking under `src/torq/utils/benchmark/`. Shared helpers live under `src/torq/utils/`. Generic model-workflow tools (ONNX quantization, TFLite static-shape conversion) ship in the `torq-compiler` package (`torq.lab`).
 
 For new or updated tools, it is easiest to keep the command line wrapper thin and put the behavior in importable functions. Then tests can call those functions directly, with CLI-level tests reserved for argument parsing, file wiring, or user-visible behavior.
 
