@@ -12,11 +12,49 @@ import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 import pytest
+from onnx import TensorProto, helper, numpy_helper
 
 from support.model_export import StubExporter
 
 
 pytestmark = pytest.mark.unit
+
+
+def test_qwen_weight_quantization_preserves_fp32_onnx(tmp_path, monkeypatch):
+    from torq.models.qwen.export import QwenModelExporter
+
+    weight = numpy_helper.from_array(np.ones((64, 16), dtype=np.float32), "weight")
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["input", "weight"], ["output"], name="matmul")],
+        "main",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 64])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 16])],
+        [weight],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)], ir_version=10)
+    source = tmp_path / "source"
+    source.mkdir()
+    path = source / "model.onnx"
+    onnx.save(model, path, save_as_external_data=True, location="weights.data")
+
+    exporter = QwenModelExporter.__new__(QwenModelExporter)
+    exporter._prepared = True
+    exporter._export_dir = source
+    exporter._quantize_dir = tmp_path / "quantized"
+    exporter._export_paths = {"model": path}
+    exporter._weight_quantization = "int4"
+    exporter._split_model = False
+    exporter._gptq_checkpoint = None
+    monkeypatch.setattr(exporter, "_write_compile_flags_snapshot", lambda _path: None)
+
+    exporter.weight_quantize_models()
+
+    quantized = exporter._export_paths["model"]
+    assert quantized.parent == exporter._quantize_dir
+    onnx.checker.check_model(quantized, full_check=True)
+    dql = onnx.load(quantized).graph.node[0]
+    assert dql.op_type == "DequantizeLinear"
+    assert onnx.load(path).graph.node[0].op_type == "MatMul"
 
 
 def _identity_model() -> onnx.ModelProto:

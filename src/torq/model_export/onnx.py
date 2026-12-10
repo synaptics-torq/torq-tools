@@ -22,6 +22,7 @@ from onnxruntime.transformers.optimizer import optimize_model
 from torq.lab.model_tools.dtype_conversion.onnx import (
     convert_model
 )
+from torq.lab.quantization.onnx.weights import WeightQuantizer
 from torq.lab.quantization.onnx.dynamic import (
     analyze_dynamic_quantization,
     onnx_dynamic_quantize_file,
@@ -75,6 +76,26 @@ class ORTOptimizerConfig:
     model_type: str = "bert"
     verbose: bool = False
     extra_args: dict[str, Any] = field(default_factory=dict)
+
+
+class DQLWeightQuantizer(WeightQuantizer):
+    """Emit valid fp32 ONNX with both current and older compiler wheels."""
+
+    def _convert_non_weight_to_bf16(self, model) -> None:
+        # Older wheels invoke this hook after emitting DequantizeLinear nodes.
+        pass
+
+    def _quantize_to_dql(self, model, matmul_info, config, precomputed=None) -> None:
+        node_count = len(model.graph.node)
+        super()._quantize_to_dql(model, matmul_info, config, precomputed=precomputed)
+        # Older wheels also emit bf16 scales. DQL returns the scale dtype,
+        # so the newly generated scales must match the fp32 activations.
+        added_nodes = len(model.graph.node) - node_count
+        scales = {node.input[1] for node in model.graph.node[:added_nodes]}
+        for init in model.graph.initializer:
+            if init.name in scales and init.data_type == onnx.TensorProto.BFLOAT16:
+                values = onnx.numpy_helper.to_array(init).astype(np.float32)
+                init.CopyFrom(onnx.numpy_helper.from_array(values, name=init.name))
 
 
 class OnnxModelExporterBase(ABC):
@@ -185,6 +206,17 @@ class OnnxModelExporterBase(ABC):
                 self._logger.info(
                     "(Torq-export) Staged '%s' (%s) -> '%s'", npy.name, data.dtype, dst
                 )
+
+    def _stage_compiled_assets(self, roots: set[Path], compiler_args: list[str]) -> None:
+        for option in reversed(compiler_args):
+            name, _, value = option.partition("=")
+            if name.lstrip("-") == "torq-convert-io-dtype":
+                if value.lower() in ("", "true", "1"):
+                    self._stage_runtime_dtype_artefacts(roots)
+                    return
+                break
+        for root in sorted(roots):
+            self._copy_runtime_assets(self._torq_dir, root)
 
     def _name_trimmed_lm_head(self, *src_dirs: str | os.PathLike) -> None:
         """Rename ``lm_head.vmfb`` in ``self._torq_dir`` to ``lm_head.vmfb.trim``
