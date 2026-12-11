@@ -38,7 +38,7 @@ import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 from torq.utils.logging import configure_logging
-from torq.utils.onnx import check_dynamic_shapes
+from torq.utils.onnx import check_dynamic_shapes, save_onnx
 
 from .export import (
     LiquidModelExporter,
@@ -96,7 +96,6 @@ class LiquidVLModelExporter(LiquidModelExporter):
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
         dynamic_quantize: bool = False,
-        convert_dtypes: bool = False,
         split_weights: bool = False,
         compile_vision: bool = False,
         static_models: bool = True,
@@ -115,7 +114,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
         # bodies (lm_head dropped, last_hidden_states output) + emits a
         # single standalone lm_head.onnx (last_hidden_states->logits) shared
         # by both; it runs at ONNX-export time, so
-        # --convert-dtypes / --dynamic-quantize each apply to every component
+        # --dynamic-quantize applies to every component
         # independently.
         self._split_lm_head = edit_args.get("split_lm_head", False)
         if self._split_lm_head and not static_models:
@@ -143,8 +142,9 @@ class LiquidVLModelExporter(LiquidModelExporter):
         # Also build + compile the one-shot image-prefill decoder, split into N
         # layer-boundary parts (decoder_image_<N>part_<A..>.vmfb). 2, 3 or 5.
         self._image_decoder_parts = edit_args.get("image_decoder_parts", None)
+        if self._image_decoder_parts and not static_models:
+            raise ValueError("--image-decoder-parts requires a static export")
         self._dynamic_decoder = None  # captured pre-static for the image build
-        self._simulate_bf16 = edit_args.get("simulate_bf16", False)
         self._replace_conv1d = not edit_args.get("keep_conv1d", False)
 
         # --- resolve the text-decoder architecture config -------------------
@@ -176,7 +176,6 @@ class LiquidVLModelExporter(LiquidModelExporter):
             Path(models_dir),
             show_model_info=show_model_info,
             dynamic_quantize=dynamic_quantize,
-            convert_dtypes=convert_dtypes,
             split_weights=split_weights,
             opt_configs={},  # LFM2 custom ops break the ORT bert optimizer
         )
@@ -260,13 +259,11 @@ class LiquidVLModelExporter(LiquidModelExporter):
         root = self._models_dir / "export" / model_topology
         export_dir = root / self._model_dtype / suffix
         quantize_dir = root / "quantized" / suffix
-        convert_dir = root / "bf16" / suffix
         # Compiled artifacts live in the variant that is actually compiled
         # (see the base class contract for _setup_dirs).
-        variant_dir = convert_dir if self._convert_dtypes else (
-            quantize_dir if self._dynamic_quantize else export_dir)
+        variant_dir = quantize_dir if self._dynamic_quantize else export_dir
         torq_dir = variant_dir / "compiled"
-        return onnx_dir, export_dir, quantize_dir, convert_dir, torq_dir
+        return onnx_dir, export_dir, quantize_dir, torq_dir
 
     def _download_source(self, target_dir: Path):
         """Fetch the LFM2-VL ONNX components from the mirror repos.
@@ -333,9 +330,12 @@ class LiquidVLModelExporter(LiquidModelExporter):
         return super()._export_path_for_component(component)
 
     def _load_onnx(self) -> dict[str, onnx.ModelProto]:
+        vision_path = self._onnx_dir / f"{VISION}.onnx"
+        if self._vision_res and not vision_path.exists():
+            # Fail before the long decoder export: --vision-res builds from this file.
+            raise FileNotFoundError(f"`--vision-res` needs the source vision encoder '{vision_path}'")
         components: dict[str, onnx.ModelProto] = {DECODER: self._load_decoder()}
 
-        vision_path = self._onnx_dir / f"{VISION}.onnx"
         if vision_path.exists():
             self._logger.info("Loading vision encoder '%s'...", vision_path)
             components[VISION] = onnx.load(vision_path, load_external_data=True)
@@ -561,17 +561,6 @@ class LiquidVLModelExporter(LiquidModelExporter):
         # leading inputs: token_embedding (0), position_ids (1).
         self._reorder_decoder_inputs(model_path)
         self._stage_runtime_assets(Path(model_path).parent)
-        if self._simulate_bf16 and component == DECODER:
-            self._logger.info("(model) Creating bf16-simulated copy...")
-            sim_dir = Path(model_path).parent.parent / "bf16_sim" / "static"
-            sim_dir.mkdir(parents=True, exist_ok=True)
-            import shutil
-            sim_path = sim_dir / Path(model_path).name
-            shutil.copy2(model_path, sim_path)
-            emb_src = self._embed_lut_path()
-            if emb_src.exists():
-                shutil.copy2(emb_src, sim_dir / "token_embeddings.npy")
-            self._simulate_bf16_precision(sim_path)
 
     def _reorder_decoder_inputs(self, model_path: str | os.PathLike):
         """Pin ``token_embedding`` then ``position_ids`` as the first two graph
@@ -585,64 +574,22 @@ class LiquidVLModelExporter(LiquidModelExporter):
         model.graph.input.extend(front + rest)
         self._save_component_model(model, model_path)
 
-    # ----------------------------------------------------------------- convert
-    def convert_models(
-        self,
-        convert_dir: str | os.PathLike | None = None,
-        preserve_io: bool = False,
-    ):
-        """Convert the exported fp32 ONNX (and the embedding LUT) to bf16.
-
-        Skips the int64→int32 post-step (LFM2 Shape/Unsqueeze/Split chains
-        break it) like the 350m exporter, and skips the vision encoder unless
-        ``--compile-vision`` was requested."""
-        import shutil
-        from torq.lab.model_tools.dtype_conversion.onnx import convert_model as _convert_dtype
-
-        if not self._convert_dtypes:
-            self._logger.warning("Skipping conversion as convert_dtypes==False")
-            return
-        self._convert_dir = Path(convert_dir or self._convert_dir)
-        if self._convert_dir.exists():
-            shutil.rmtree(self._convert_dir, ignore_errors=True)
-        self._convert_dir.mkdir(parents=True, exist_ok=True)
-
-        # The static vision encoder has its own build+bf16 pipeline, so pull the
-        # dynamic vision component out of the plain bf16-convert loop.
-        vision_src = None
+    def export_onnx(self, validate: bool = True, cleanup: bool = True):
+        super().export_onnx(validate=validate, cleanup=cleanup)
+        # Host-side runtime files sit next to the exported components, where dynamic
+        # quantization and export_torq pick them up (the static path also stages them per patch).
+        self._embed_lut_path()
+        self._stage_runtime_assets(self._export_dir)
         if self._vision_res:
-            vp = self._export_paths.pop(VISION, None)
-            vision_src = str(vp) if vp else None
-
-        for comp, model_path in list(self._export_paths.items()):
-            if comp == VISION and not self._compile_vision:
-                self._logger.info("(ONNX-convert) Skipping vision encoder (fp32 only)")
-                continue
-            self._logger.info("(ONNX-convert) Converting '%s' to bf16...", model_path)
-            converted = self._convert_dir / model_path.name
-            _convert_dtype(model_path, converted, "bf16", convert_io=not preserve_io)
-            self._export_paths[comp] = converted
-
-        # The convert variant carries the canonical (fp32) LUT next to its
-        # ONNX; export_torq stages the runtime-dtype copy in compiled/ when
-        # the compile flags convert the vmfb I/O.
-        emb_src = self._embed_lut_path()
-        if emb_src.exists():
-            shutil.copy2(emb_src, self._convert_dir / emb_src.name)
-        self._stage_runtime_assets(self._convert_dir)
-
-        if self._vision_res and vision_src:
-            self._make_static_vision(vision_src)
-
+            self._make_static_vision(str(self._export_paths[VISION]))
         if self._image_decoder_parts:
             self._make_image_decoder_parts()
 
     def _make_image_decoder_parts(self):
         """Build the one-shot image-prefill decoder + split into N layer parts,
-        registering each ``decoder_image_<N>part_<label>`` bf16 component so
+        registering each ``decoder_image_<N>part_<label>`` component so
         export_torq compiles it. See :mod:`._image_prefill`."""
         from ._image_prefill import build_image_decoder, split_image_decoder
-        from torq.lab.model_tools.dtype_conversion.onnx import convert_model as _convert_dtype
 
         n = self._image_decoder_parts
         self._logger.info("(image-decoder) building cache-only image decoder + %d-part split...", n)
@@ -653,18 +600,13 @@ class LiquidVLModelExporter(LiquidModelExporter):
         )
         for label, part in split_image_decoder(full, n):
             name = f"decoder_image_{n}part_{label}"
-            fp32 = self._convert_dir / f"{name}.fp32.onnx"
-            onnx.save(part, str(fp32), save_as_external_data=True,
-                      location=fp32.name + "_data", size_threshold=1024)
-            bf16 = self._convert_dir / f"{name}.onnx"
-            _convert_dtype(str(fp32), str(bf16), "bf16", convert_io=True)
-            # Drop the large fp32 intermediate — only the bf16 part is compiled.
-            fp32.unlink(missing_ok=True)
-            (self._convert_dir / (fp32.name + "_data")).unlink(missing_ok=True)
-            self._verify_static_build(name, bf16)
-            self._export_paths[name] = bf16
+            path = self._export_dir / f"{name}.onnx"
+            # Saved after the base export_onnx settled the layout: use the final one directly.
+            save_onnx(part, path, split=self._split_weights)
+            self._verify_static_build(name, path)
+            self._export_paths[name] = path
             self._logger.info("(image-decoder) part %s: %d outputs -> %s",
-                              label, len(part.graph.output), bf16.name)
+                              label, len(part.graph.output), path.name)
 
     def _make_static_vision(self, vision_src: str):
         """Build a static single-resolution vision encoder and register it as a
@@ -673,7 +615,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
         from ._vision_static import build_static_vision_encoder, VISION_RES
 
         patches, grid = VISION_RES[self._vision_res]
-        out_prefix = str(self._convert_dir / f"vision_encoder_{self._vision_res}")
+        out_prefix = str(self._export_dir / f"vision_encoder_{self._vision_res}")
         self._logger.info("(vision) building static %d-res encoder from '%s'...",
                           self._vision_res, vision_src)
         # split_matmul=512: chunk the wide (3072-output) SigLIP FFN/embed
@@ -684,24 +626,12 @@ class LiquidVLModelExporter(LiquidModelExporter):
         # (validated, max abs diff ~0.002). NOTE: this only mitigates — the
         # 256-res encoder is still compile-heavy on constrained hosts; always
         # keep --torq-disable-slicing (slicing OOMs) and RAM-guard the compile.
-        bf16 = build_static_vision_encoder(
+        final = Path(build_static_vision_encoder(
             out_prefix, patches=patches, grid=grid, src=vision_src,
             split_matmul=512,
-        )
-        name = f"vision_encoder_{self._vision_res}"
-        # This component is registered after export_onnx has run, so it never
-        # passes through that loop's static-shape verification. Check it here so
-        # a static build that silently kept a symbolic dim fails the export
-        # rather than the compile.
-        self._verify_static_build(name, out_prefix + ".onnx")
-        # export_torq derives the vmfb name from the ONNX file stem, so the bf16
-        # build has to *be* vision_encoder_<res>.onnx to produce the name the
-        # board bundle and runner expect (vision_encoder_<res>.vmfb). Keep the
-        # fp32 static build as .fp32.onnx — it is the ORT reference the builder
-        # validates against — and drop the two shape-fold/ORT intermediates.
-        final = Path(out_prefix + ".onnx")
-        final.replace(Path(out_prefix + ".fp32.onnx"))
-        Path(bf16).replace(final)
+        ))
+        name = final.stem
+        self._verify_static_build(name, final)
         for scratch in (out_prefix + "_a.onnx", out_prefix + "_b.onnx"):
             Path(scratch).unlink(missing_ok=True)
         self._export_paths[name] = final
@@ -711,9 +641,8 @@ class LiquidVLModelExporter(LiquidModelExporter):
     def _verify_static_build(self, component: str, model_path: str | os.PathLike):
         """Fail unless a post-``export_onnx`` build is fully static.
 
-        The vision encoder and the image-prefill parts are registered during
-        ``convert_models``, i.e. after ``export_onnx``'s static-shape
-        verification loop has already run, so they need checking here.
+        The vision encoder and image-prefill parts are built after the base
+        exporter has verified the other components.
 
         The builders rebuild their graph with graphsurgeon as a last step, which
         leaves the new intermediates with no ``value_info`` — ~1500 tensors on the
@@ -781,7 +710,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
         ``--dynamic-quantization-skip-model`` still controls the rest.
         """
         skip = list(skip or [])
-        if VISION not in skip and not (self._compile_vision or self._vision_res):
+        if VISION not in skip and (not self._compile_vision or self._vision_res):
             self._logger.info(
                 "(ONNX-quantize) Skipping '%s' (not compiled in this run)", VISION,
             )
@@ -805,7 +734,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
         """Compile the decoder (and, if requested, the vision encoder / image
         decoder parts)."""
         skip = list(skip or [])
-        if not self._compile_vision and VISION not in skip:
+        if (not self._compile_vision or self._vision_res) and VISION not in skip:
             skip.append(VISION)
         return super().export_torq(*args, skip=skip, torq_compile_args=torq_compile_args, **kwargs)
 
@@ -880,11 +809,9 @@ def export_liquid_vl_from_args(args: argparse.Namespace):
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
         dynamic_quantize=args.dynamic_quantize,
-        convert_dtypes=args.convert_dtypes,
         split_weights=args.split_weights,
         compile_vision=args.compile_vision,
         static_models=not args.dynamic_models,
-        simulate_bf16=args.simulate_bf16,
         keep_conv1d=args.keep_conv1d,
         split_lm_head=args.split_lm_head,
         vision_res=args.vision_res,
@@ -902,8 +829,6 @@ def export_liquid_vl_from_args(args: argparse.Namespace):
             uint8_weights=args.dynamic_quantize_uint8_weights,
             per_tensor=args.dynamic_quantize_per_tensor,
         )
-    if args.convert_dtypes:
-        exporter.convert_models(preserve_io=args.preserve_io_dtypes)
     if not args.skip_torq:
         exporter.export_torq(
             torq_compile_args=args.compile_flags or [],

@@ -30,8 +30,7 @@ Export and compile the text decoder:
 
 ```sh
 torq-export-model liquid-vl \
-    --models-dir models/liquid-2p5-450M-VL \
-    --convert-dtypes
+    --models-dir models/liquid-2p5-450M-VL
 ```
 
 To also build a static vision encoder and a two-part image-prefill decoder:
@@ -39,12 +38,11 @@ To also build a static vision encoder and a two-part image-prefill decoder:
 ```sh
 torq-export-model liquid-vl \
     --models-dir models/liquid-2p5-450M-VL \
-    --convert-dtypes \
     --vision-res 256 \
     --image-decoder-parts
 ```
 
-`--vision-res` and `--image-decoder-parts` require `--convert-dtypes`. Use `--skip-torq` to generate the ONNX components without compiling them.
+Use `--skip-torq` to generate the ONNX components without compiling them.
 
 ## Model-specific options
 
@@ -59,7 +57,7 @@ torq-export-model liquid-vl \
 
 ## Output and deployment
 
-The conversion command above writes to `models/liquid-2p5-450M-VL/export/split_lm_head/bf16/static/`. Compiled models and runtime assets are in its `compiled/` subdirectory. With `--no-split-lm-head`, the topology directory is `unified/` and the decoder is named `decoder_model_merged`.
+The conversion command above writes to `models/liquid-2p5-450M-VL/export/split_lm_head/fp32/static/`. Compiled models and runtime assets are in its `compiled/` subdirectory. With `--no-split-lm-head`, the topology directory is `unified/` and the decoder is named `decoder_model_merged`.
 
 | Artifact | Produced by |
 |---|---|
@@ -78,5 +76,5 @@ The exporter produces separate components. Image preprocessing, merging image fe
 
 - The source vision encoder has dynamic image shapes. Use a static `--vision-res` export for Torq deployment.
 - Static vision and image-prefill compilation can take substantial time and memory. The 256-resolution vision VMFB can approach 1.77 GB; check that the generated artifacts fit the target's memory alongside runtime state.
-- Automatic end-to-end vision-language validation is not performed by this exporter. Validate image preprocessing and component integration with the deployment runner. See the [validation notes](../README.md#validation) for bf16 ONNX Runtime limitations.
+- Automatic end-to-end vision-language validation is not performed by this exporter. Validate image preprocessing and component integration with the deployment runner. See the [validation notes](../README.md#validation) for ONNX Runtime checks.
 - Set `--max-gen-tokens` large enough for the image tokens, text prompt and generated response.

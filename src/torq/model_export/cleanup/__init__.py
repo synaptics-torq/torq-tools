@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright © 2026 Synaptics Incorporated.
 """Model-agnostic ONNX graph cleanup.
 
-Undo common exporter artifacts before dtype conversion
-(``torq-convert-dtype`` from torq-compiler) and Torq compilation, by
+Undo common exporter artifacts before Torq compilation by
 composing the ``CollapseUnrolledConcat`` and ``FoldConvBatchNorm`` graph
 edits with ORT-backed constant folding. See
 :mod:`torq.model_export.cleanup.onnx`.

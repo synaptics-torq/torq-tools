@@ -152,8 +152,8 @@ def split_image_decoder(full_model, nparts):
 
         # In the last part the final layer's gating dies, leaving its conv Split
         # with dead (dangling) output slices. A Split's output count must equal
-        # its `split` sizes, but the bf16 converter trims the dangling outputs
-        # and then shape inference fails. So replace any Split that has a dead
+        # its `split` sizes. Export cleanup can trim the dangling outputs and
+        # make shape inference fail. Replace any Split that has a dead
         # output with a Slice per *live* output (correct byte range from the
         # `/output_N` position) and drop the Split — the dead slices are simply
         # never computed.

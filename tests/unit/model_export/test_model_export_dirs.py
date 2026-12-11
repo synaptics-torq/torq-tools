@@ -12,11 +12,49 @@ import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 import pytest
+from onnx import TensorProto, helper, numpy_helper
 
 from support.model_export import StubExporter
 
 
 pytestmark = pytest.mark.unit
+
+
+def test_qwen_weight_quantization_preserves_fp32_onnx(tmp_path, monkeypatch):
+    from torq.models.qwen.export import QwenModelExporter
+
+    weight = numpy_helper.from_array(np.ones((64, 16), dtype=np.float32), "weight")
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["input", "weight"], ["output"], name="matmul")],
+        "main",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 64])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 16])],
+        [weight],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)], ir_version=10)
+    source = tmp_path / "source"
+    source.mkdir()
+    path = source / "model.onnx"
+    onnx.save(model, path, save_as_external_data=True, location="weights.data")
+
+    exporter = QwenModelExporter.__new__(QwenModelExporter)
+    exporter._prepared = True
+    exporter._export_dir = source
+    exporter._quantize_dir = tmp_path / "quantized"
+    exporter._export_paths = {"model": path}
+    exporter._weight_quantization = "int4"
+    exporter._split_model = False
+    exporter._gptq_checkpoint = None
+    monkeypatch.setattr(exporter, "_write_compile_flags_snapshot", lambda _path: None)
+
+    exporter.weight_quantize_models()
+
+    quantized = exporter._export_paths["model"]
+    assert quantized.parent == exporter._quantize_dir
+    onnx.checker.check_model(quantized, full_check=True)
+    dql = onnx.load(quantized).graph.node[0]
+    assert dql.op_type == "DequantizeLinear"
+    assert onnx.load(path).graph.node[0].op_type == "MatMul"
 
 
 def _identity_model() -> onnx.ModelProto:
@@ -29,6 +67,20 @@ def _identity_model() -> onnx.ModelProto:
         opset=17,
     )
     return gs.export_onnx(graph)
+
+
+def test_bf16_source_is_rejected_before_resetting_export_dir(tmp_path):
+    model = _identity_model()
+    model.graph.input[0].type.tensor_type.elem_type = TensorProto.BFLOAT16
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    artifact = export_dir / "model.onnx"
+    artifact.write_bytes(b"previous export")
+
+    exporter = StubExporter(tmp_path, {"model": model})
+    with pytest.raises(ValueError, match="uses BF16 ONNX"):
+        exporter.export_onnx(validate=False)
+    assert artifact.read_bytes() == b"previous export"
 
 
 def test_construction_leaves_existing_export_artifacts_untouched(tmp_path):
@@ -167,16 +219,3 @@ def test_dynamic_quantize_models_copies_runtime_assets_from_export_dir(tmp_path)
     quantize_dir = tmp_path / "quantize"
     assert (quantize_dir / "config.json").read_text() == "{}"
     assert (quantize_dir / "extra_data.npy").read_bytes() == b"npy-bytes"
-
-
-def test_convert_models_skip_list_updates_export_paths(tmp_path):
-    """A skipped component is copied into convert_dir; later stages (e.g. export_torq) must pick up that copy, not the stale pre-conversion path."""
-    exporter = StubExporter(tmp_path, {"model": _identity_model()}, convert_dtypes=True)
-    exporter.export_onnx(validate=False)
-    original_bytes = (tmp_path / "export" / "model.onnx").read_bytes()
-
-    exporter.convert_models(skip=["model"])
-
-    converted_path = tmp_path / "convert" / "model.onnx"
-    assert converted_path.read_bytes() == original_bytes
-    assert exporter._export_paths["model"] == converted_path

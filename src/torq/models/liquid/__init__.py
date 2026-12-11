@@ -16,7 +16,6 @@ from ...graph_edit.harness import add_graph_edit_harness_args
 DEFAULT_MODEL_SIZE: Final[str] = "350m"
 DEFAULT_GEN_TOKENS: Final[int] = 256
 DEFAULT_IS_INSTRUCT: Final[bool] = False
-OPTIMUM_DTYPES: Final[list[str]] = ["fp32", "fp16", "bf16"]
 MODEL_SIZES: Final[list[str]] = ["350m", "230m"]
 MODEL_DTYPES: Final[list[str]] = ["fp32"]
 
@@ -40,16 +39,9 @@ def add_liquid_export_args(parser: argparse.ArgumentParser):
     )
     add_onnx_args(
         parser,
-        convert_dtypes=["bf16", "fp16"],
         allow_no_opt=False,
         extract_embeddings=True,
         dynamic_models=True,
-    )
-    parser.add_argument(
-        "--simulate-bf16",
-        action="store_true",
-        default=False,
-        help="Simulate bf16 inference by sandwiching each op with fp32→bf16→fp32 casts (for measuring quantization impact)",
     )
     parser.add_argument(
         "--keep-conv1d",
@@ -82,7 +74,6 @@ def add_liquid_vl_export_args(parser: argparse.ArgumentParser):
     )
     add_onnx_args(
         parser,
-        convert_dtypes=["bf16", "fp16"],
         allow_no_opt=False,
         dynamic_models=True,
     )
@@ -120,12 +111,6 @@ def add_liquid_vl_export_args(parser: argparse.ArgumentParser):
             "Runs all 64 image tokens through the decoder in one shot for lower "
             "TTFT."
         ),
-    )
-    parser.add_argument(
-        "--simulate-bf16",
-        action="store_true",
-        default=False,
-        help="Simulate bf16 inference by sandwiching each op with fp32→bf16→fp32 casts",
     )
     parser.add_argument(
         "--keep-conv1d",

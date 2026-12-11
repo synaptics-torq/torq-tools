@@ -8,7 +8,6 @@ import os
 import shutil
 from pathlib import Path
 
-import ml_dtypes
 import numpy as np
 import onnx
 from onnx import version_converter
@@ -32,19 +31,13 @@ from ...utils.compile import (
     read_compile_flags_file,
     select_compile_flags_entry,
 )
-from torq.lab.model_tools.dtype_conversion.onnx import (
-    FP32Converter,
-    Int64Converter,
-)
-from torq.lab.quantization.onnx.weights import (
-    QuantizationConfig,
-    WeightQuantizer,
-)
+from torq.lab.quantization.onnx.weights import QuantizationConfig
 from ...model_export.hf import (
     hf_download_source_model,
     optimum_export_onnx,
 )
 from ...model_export.onnx import (
+    DQLWeightQuantizer,
     ORTOptimizerConfig,
     OnnxModelExporterBase,
 )
@@ -54,67 +47,6 @@ from ...utils.logging import configure_logging
 
 # Trimmed LM-head vocab is padded to a multiple of this (see _patch_static_model).
 VOCAB_PAD_MULTIPLE = 64
-
-class _QwenLargeModelConverterMixin:
-    """
-    Dtype conversion path for Qwen's multi-gigabyte external-data ONNX model.
-
-    The shared dtype converter performs ONNX in-memory shape inference before
-    and after conversion. Qwen3-0.6B exceeds protobuf's serialization limit
-    when that path is used.
-
-    Qwen's static model has already passed strict static-shape verification,
-    so conversion can operate directly on the GraphSurgeon graph. Path-based
-    shape inference is performed after the converted model is saved.
-    """
-
-    def convert_model(
-        self,
-        input_model: onnx.ModelProto,
-    ) -> onnx.ModelProto:
-        root, *subgraphs = self._collect_all_graphs(
-            gs.import_onnx(input_model)
-        )
-
-        for graph in subgraphs:
-            self._fold_literal_constants(graph)
-            self._convert_graph(graph)
-            self._update_inputs(graph)
-            self._update_outputs(graph)
-            self._check_conversion(graph)
-
-        self._fold_literal_constants(root)
-        self._convert_graph(root)
-        self._update_inputs(root)
-        self._update_outputs(root)
-        self._check_conversion(root)
-
-        converted_model = gs.export_onnx(root)
-        converted_model.ir_version = input_model.ir_version
-
-        return converted_model
-
-
-class _QwenFP32Converter(
-    _QwenLargeModelConverterMixin,
-    FP32Converter,
-):
-    pass
-
-
-class _QwenInt64Converter(
-    _QwenLargeModelConverterMixin,
-    Int64Converter,
-):
-    pass
-
-class _QwenDQLOnlyQuantizer(WeightQuantizer):
-    """Insert quantized DQL weights without running the generic dtype converters."""
-
-    def _convert_non_weight_to_bf16(self, model) -> None:
-        # Qwen must use its large-model-safe conversion pipeline afterward.
-        pass
-
 
 class QwenModelExporter(OnnxModelExporterBase):
     """Export Qwen models to static ONNX and Torq artifacts."""
@@ -129,7 +61,6 @@ class QwenModelExporter(OnnxModelExporterBase):
         models_dir: str | os.PathLike = "models",
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
-        convert_dtypes: bool = False,
         split_lm_head: bool = False,
         split_model: bool = False,
         weight_quantization: str | None = None,
@@ -192,7 +123,6 @@ class QwenModelExporter(OnnxModelExporterBase):
             self._config,
             Path(models_dir) / self._hf_repo,
             show_model_info=show_model_info,
-            convert_dtypes=convert_dtypes,
             opt_configs={
                 "model": ORTOptimizerConfig(
                     num_heads=self._config.num_attention_heads,
@@ -254,11 +184,11 @@ class QwenModelExporter(OnnxModelExporterBase):
             / ("static" if self._static_models else "dynamic")
         )
 
-        convert_dir = (
+        quantize_dir = (
             self._models_dir
             / "export"
             / "onnx"
-            / "converted"
+            / "quantized"
             / ("static" if self._static_models else "dynamic")
         )
 
@@ -266,11 +196,11 @@ class QwenModelExporter(OnnxModelExporterBase):
             self._models_dir
             / "export"
             / "torq"
-            / ("converted" if self._convert_dtypes else self._model_dtype)
+            / ("quantized" if self._weight_quantization else self._model_dtype)
             / ("static" if self._static_models else "dynamic")
         )
 
-        return onnx_dir, export_dir, None, convert_dir, torq_dir
+        return onnx_dir, export_dir, quantize_dir, torq_dir
 
     def _load_onnx(self) -> dict[str, onnx.ModelProto]:
         model_path = self._onnx_dir / "model.onnx"
@@ -356,7 +286,7 @@ class QwenModelExporter(OnnxModelExporterBase):
             attention.append(EditSpec("ReadOnlyKVCache", attention_args))
         blocks["model.patch (attention)"] = attention
         if self._split_lm_head:
-            blocks["transformer.convert"] = [EditSpec("SplitRotarySlices")]
+            blocks["model.patch (rotary slices)"] = [EditSpec("SplitRotarySlices")]
         return blocks
 
     def _make_model_static(
@@ -576,6 +506,8 @@ class QwenModelExporter(OnnxModelExporterBase):
         editor.reorder_graph_input("position_ids", 1)
 
         editor.freeze_shape_seeds()
+        if self._split_lm_head:
+            editor.apply_specs(blocks["model.patch (rotary slices)"], self._harness)
 
         if self._split_model:
             split_dir = Path(model_path).parent
@@ -701,7 +633,7 @@ class QwenModelExporter(OnnxModelExporterBase):
         converted = version_converter.convert_version(model, target_opset)
 
         self._logger.info(
-            "(ONNX-convert) Upgraded opset %d -> %d",
+            "(ONNX-quantize) Upgraded opset %d -> %d",
             current,
             target_opset,
         )
@@ -945,312 +877,34 @@ class QwenModelExporter(OnnxModelExporterBase):
         if self._static_models:
             validate_long_context(self._logger, runner, reference_runner, self._max_gen_tokens)
 
-    def _infer_converted_shapes(
-        self,
-        model_path: str | os.PathLike,
-    ) -> None:
-        """Run large-model-safe path-based shape inference."""
+    def weight_quantize_models(self):
+        """Write DQL weights for the split components using external data."""
+        self._prepare()
+        source_dir = self._export_dir
+        if self._quantize_dir.exists():
+            shutil.rmtree(self._quantize_dir)
+        self._copy_runtime_assets(self._quantize_dir, source_dir)
+        self._write_compile_flags_snapshot(self._quantize_dir)
 
-        model_path = Path(model_path)
-
-        inferred_path = model_path.with_name(
-            f"{model_path.stem}_inferred.onnx"
+        bits = 4 if self._weight_quantization == "int4" else 8
+        config = QuantizationConfig.uniform(bits, 32)
+        quantizer = DQLWeightQuantizer(
+            skip_layers=[ReplaceLegacyRotaryCache.TABLE_NAME, PrecomputeRotaryTables.TABLE_NAME],
         )
-
-        try:
-            onnx.shape_inference.infer_shapes_path(
-                model_path,
-                inferred_path,
-                data_prop=True,
-            )
-
-            os.replace(
-                inferred_path,
-                model_path,
-            )
-
-        finally:
-            if inferred_path.exists():
-                inferred_path.unlink()
-
-    def convert_models(
-        self,
-        convert_dir: str | os.PathLike | None = None,
-        preserve_io: bool = False,
-    ):
-        """
-        Convert Qwen fp32 -> bf16 and int64 -> int32 without using
-        in-memory ONNX shape inference.
-
-        Qwen3-0.6B uses multi-gigabyte external tensor data, which exceeds
-        protobuf serialization limits in the shared converter's shape-
-        inference path.
-        """
-
-        if not self._convert_dtypes:
-            self._logger.warning(
-                "Skipping conversion as convert_dtypes==False"
-            )
-            return
-
-        self._convert_dir = Path(
-            convert_dir or self._convert_dir
-        )
-
-        if self._convert_dir.exists():
-            shutil.rmtree(
-                self._convert_dir,
-                ignore_errors=True,
-            )
-
-        self._convert_dir.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        source_dir = self._export_paths["model"].parent
-
-        for comp, model_path in self._export_paths.items():
-            converted_model_path = (
-                self._convert_dir / model_path.name
-            )
-
-            self._logger.info(
-                "(ONNX-convert) Converting model '%s' to dtype bf16...",
-                str(model_path),
-            )
-
-            # Populate intermediate tensor dtype metadata before BF16 conversion.
-            # Qwen3-0.6B is too large for in-memory shape inference, so use
-            # ONNX's path-based inference on a temporary FP32 model.
-            inferred_fp32_path = (
-                Path(model_path).with_name(
-                    f"{Path(model_path).stem}_fp32_inferred.onnx"
-                )
-            )
-
-            try:
-                onnx.shape_inference.infer_shapes_path(
-                    model_path,
-                    inferred_fp32_path,
-                    data_prop=True,
-                )
-
-                if self._weight_quantization is not None:
-                    # Block-wise DequantizeLinear needs opset 21. Upgrade the
-                    # graph structure only; weights stay in external data.
-                    fp32_model = onnx.load(
-                        inferred_fp32_path,
-                        load_external_data=False,
-                    )
-                    fp32_model = self._upgrade_opset(fp32_model, 21)
-                    load_external_data_for_model(
-                        fp32_model,
-                        str(Path(model_path).parent),
-                    )
-                else:
-                    fp32_model = onnx.load(inferred_fp32_path)
-            finally:
-                if inferred_fp32_path.exists():
-                    inferred_fp32_path.unlink()
-
-            # Quantize supported split-component MatMul weights to INT8/INT4
-            # DQL before the Qwen-specific BF16/int32 conversion pipeline.
-            # Without the A/B split, model.onnx is the whole transformer.
-            quantized_components = {
-                "transformer_part_A.onnx",
-                "transformer_part_B.onnx",
-                "lm_head.onnx",
-            }
-            if not self._split_model:
-                quantized_components.add("model.onnx")
-
-            if (
-                self._split_lm_head
-                and self._weight_quantization is not None
-                and model_path.name in quantized_components
-            ):
-                bits = 4 if self._weight_quantization == "int4" else 8
-
-                self._logger.info(
-                    "(ONNX-quantize) Quantizing %s weights to INT%d%s...",
-                    model_path.name,
-                    bits,
-                    " (GPTQ)" if self._gptq_checkpoint else "",
-                )
-
-                quantizer = _QwenDQLOnlyQuantizer(
-                    model_path=inferred_fp32_path,
-                    output_path=converted_model_path,
-                    # One-hot rotary table lookups are not weight MatMuls.
-                    skip_layers=[ReplaceLegacyRotaryCache.TABLE_NAME, PrecomputeRotaryTables.TABLE_NAME],
-                )
-
-                # Reuse the already shape-inferred model instead of loading
-                # the original uninferred graph again.
-                quantizer._model = fp32_model
-
-                quant_config = QuantizationConfig.uniform(
-                    bits=bits,
-                    block_size=32,
-                )
-
-                matmul_info = quantizer._find_matmul_weights(
-                    fp32_model
-                )
-
-                dql_kwargs = {}
-                if self._gptq_checkpoint is not None:
-                    dql_kwargs["precomputed"] = self._load_gptq_weights(
-                        matmul_info, source_dir / "token_id_lut.npy"
-                    )
-
-                quantizer._quantize_to_dql(
-                    fp32_model,
-                    matmul_info,
-                    quant_config,
-                    **dql_kwargs,
-                )
-
-                self._logger.info(
-                    "(ONNX-quantize) Quantized %d MatMul weight layers in %s",
-                    len(matmul_info),
-                    model_path.name,
-                )
-
-            bf16_converter = _QwenFP32Converter(
-                "bf16",
-                convert_io=not preserve_io,
-            )
-
-            bf16_model = bf16_converter.convert_model(
-                fp32_model
-            )
-
-            self._save_large_external_model(
-                bf16_model,
-                converted_model_path,
-            )
-
-            self._infer_converted_shapes(
-                converted_model_path,
-            )
-
-            self._logger.info(
-                "(ONNX-convert) Successfully converted model to dtype bf16 @ '%s'",
-                str(converted_model_path),
-            )
-
-            self._logger.info(
-                "(ONNX-convert) Converting model '%s' to dtype int32...",
-                str(converted_model_path),
-            )
-
-            bf16_model = onnx.load(
-                converted_model_path
-            )
-
-            int64_converter = _QwenInt64Converter(
-                "int32",
-                convert_io=not preserve_io,
-                enforce_io_casts=True,
-            )
-
-            converted_model = int64_converter.convert_model(
-                bf16_model
-            )
-
-            if self._split_lm_head:
-                converted_editor = DecoderGraphEditor.from_onnx(
-                    converted_model,
-                    self._onnx_export_dtype,
-                    **self._editor_dump_kwargs(converted_model_path),
-                )
-
-                if model_path.name != "lm_head.onnx":
-                    converted_editor.apply_specs(
-                        self.graph_edit_blocks()["transformer.convert"], self._harness,
-                    )
-
-                # Torq takes int32 shape parameters, which ONNX shape inference rejects.
-                converted_model = converted_editor.to_onnx(
-                    check_type=False,
-                    strict_mode=False,
-                    override_ir=converted_model.ir_version,
-                )
-
-            self._save_large_external_model(
-                converted_model,
-                converted_model_path,
-            )
-
-            self._infer_converted_shapes(
-                converted_model_path,
-            )
-
-            self._logger.info(
-                "(ONNX-convert) Successfully converted model to dtype int32 @ '%s'",
-                str(converted_model_path),
-            )
-
-            self._export_paths[comp] = (
-                converted_model_path
-            )
-
-        if self._split_lm_head:
-            embeddings_src = source_dir / "token_embeddings.npy"
-            embeddings_dst = self._convert_dir / "token_embeddings.npy"
-
-            if not embeddings_src.exists():
-                raise FileNotFoundError(
-                    f"Qwen split runtime requires {embeddings_src}"
-                )
-
-            embeddings = np.load(
-                embeddings_src,
-                mmap_mode="r",
-            )
-
-            embeddings_bf16 = np.asarray(
-                embeddings,
-                dtype=ml_dtypes.bfloat16,
-            )
-
-            np.save(
-                embeddings_dst,
-                embeddings_bf16,
-            )
-
-            self._logger.info(
-                "(ONNX-convert) Converted token embeddings to BF16 @ '%s'",
-                str(embeddings_dst),
-            )
-
-            lut_src = source_dir / "token_id_lut.npy"
-            lut_dst = self._convert_dir / "token_id_lut.npy"
-
-            if not lut_src.exists():
-                raise FileNotFoundError(
-                    f"Qwen split runtime requires {lut_src}"
-                )
-
-            lut = np.load(lut_src)
-
-            np.save(
-                lut_dst,
-                np.asarray(lut, dtype=np.int32),
-            )
-
-            self._logger.info(
-                "(ONNX-convert) Converted token ID LUT to int32 @ '%s'",
-                str(lut_dst),
-            )
-
-        self._copy_runtime_assets(
-            self._convert_dir,
-            self._export_dir,
-            include_npy_data=False,
-        )
+        for comp, path in self._export_paths.items():
+            if self._split_model and comp == "model":
+                continue
+            # Upgrade the graph without serializing the multi-GB weights.
+            model = self._upgrade_opset(onnx.load(path, load_external_data=False), 21)
+            load_external_data_for_model(model, str(path.parent))
+            matmul_info = quantizer._find_matmul_weights(model)
+            precomputed = None
+            if self._gptq_checkpoint is not None:
+                precomputed = self._load_gptq_weights(matmul_info, source_dir / "token_id_lut.npy")
+            quantizer._quantize_to_dql(model, matmul_info, config, precomputed=precomputed)
+            output = self._quantize_dir / path.name
+            self._save_large_external_model(model, output)
+            self._export_paths[comp] = output
 
     def export_torq(
         self,
@@ -1274,7 +928,7 @@ class QwenModelExporter(OnnxModelExporterBase):
         re-saves it before compilation. Qwen3-0.6B uses multi-gigabyte
         external tensor data, so that preprocessing path is avoided here.
 
-        The Qwen static/converted ONNX model has already been cleaned,
+        The Qwen static ONNX model has already been cleaned,
         shape-finalized, and validated before reaching this stage.
         """
 
@@ -1364,10 +1018,8 @@ class QwenModelExporter(OnnxModelExporterBase):
                 name,
             )
 
-        self._copy_runtime_assets(
-            self._torq_dir,
-            self._export_paths["model"].parent,
-        )
+        variant = self._quantize_dir if self._weight_quantization else self._export_dir
+        self._stage_compiled_assets({variant}, common_flags + list(torq_compile_args or []))
         self._name_trimmed_lm_head()
 
 
@@ -1412,9 +1064,6 @@ def export_qwen_from_args(args: argparse.Namespace) -> None:
     )
     if weight_quantization and not args.split_lm_head and not args.split_model:
         weight_quantization = None
-    # The quantized DequantizeLinear graph is written in bf16, so a quantized
-    # export always converts its dtypes.
-    convert_dtypes = args.convert_dtypes or weight_quantization is not None
 
     exporter = QwenModelExporter(
         static_models=not args.dynamic_models,
@@ -1424,7 +1073,6 @@ def export_qwen_from_args(args: argparse.Namespace) -> None:
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
-        convert_dtypes=convert_dtypes,
         split_model=args.split_model,
         split_lm_head=args.split_lm_head,
         weight_quantization=weight_quantization,
@@ -1442,10 +1090,8 @@ def export_qwen_from_args(args: argparse.Namespace) -> None:
         cleanup=False,
     )
 
-    if convert_dtypes:
-        exporter.convert_models(
-            preserve_io=args.preserve_io_dtypes,
-        )
+    if weight_quantization:
+        exporter.weight_quantize_models()
 
     if not args.skip_torq:
         exporter.export_torq(

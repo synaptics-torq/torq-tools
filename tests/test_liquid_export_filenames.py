@@ -5,12 +5,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from torq.models.liquid.export import LiquidModelExporter
 from torq.models.liquid.export_vl import (
     DECODER,
     DECODER_PREFILL,
+    VISION,
     LiquidVLModelExporter,
 )
 
@@ -102,7 +103,6 @@ class LiquidExporterTests(unittest.TestCase):
         exporter = LiquidModelExporter.__new__(LiquidModelExporter)
         exporter._onnx_dir = source_dir
         exporter._split_lm_head = False
-        exporter._simulate_bf16 = False
         exporter._patch_static_model = Mock()
 
         exporter.apply_post_static_patches(model_path, "model")
@@ -282,7 +282,6 @@ class LiquidSplitLMHeadTests(unittest.TestCase):
             exporter._onnx_export_dtype = TensorProto.FLOAT
             exporter._split_weights = False
             exporter._split_lm_head = True
-            exporter._simulate_bf16 = False
             exporter._onnx_dir = source_dir
             exporter._export_paths = {"model": model_path, "model_prefill": prefill_path}
             exporter._patch_static_model = Mock()
@@ -326,7 +325,6 @@ class LiquidVLSplitLMHeadTests(unittest.TestCase):
             _onnx_export_dtype=TensorProto.FLOAT,
             _split_weights=False,
             _split_lm_head=True,
-            _simulate_bf16=False,
         )
         defaults.update(attrs)
         for name, value in defaults.items():
@@ -340,23 +338,64 @@ class LiquidVLSplitLMHeadTests(unittest.TestCase):
         exporter._onnx_source_dir = source_dir
         exporter._model_dtype = "fp32"
         exporter._static_models = True
-        exporter._convert_dtypes = True
+        exporter._dynamic_quantize = False
 
         exporter._split_lm_head = False
-        _, unified_export_dir, unified_quant_dir, unified_convert_dir, unified_torq_dir = exporter._setup_dirs()
+        _, unified_export_dir, unified_quant_dir, unified_torq_dir = exporter._setup_dirs()
         exporter._split_lm_head = True
-        _, split_export_dir, split_quant_dir, split_convert_dir, split_torq_dir = exporter._setup_dirs()
+        _, split_export_dir, split_quant_dir, split_torq_dir = exporter._setup_dirs()
 
         for a, b in (
             (unified_export_dir, split_export_dir),
             (unified_quant_dir, split_quant_dir),
-            (unified_convert_dir, split_convert_dir),
             (unified_torq_dir, split_torq_dir),
         ):
             self.assertNotEqual(a, b)
         self.assertIn("unified", unified_export_dir.parts)
         self.assertIn("split_lm_head", split_export_dir.parts)
         self.assertIn("split_lm_head", split_torq_dir.parts)
+
+    def test_export_onnx_builds_special_components(self):
+        vision = self.tmp / "vision_encoder.onnx"
+        exporter = self._vl_exporter(
+            _vision_res=128,
+            _image_decoder_parts=2,
+            _export_dir=self.tmp,
+            _export_paths={VISION: vision},
+            _embed_lut_path=Mock(),
+            _stage_runtime_assets=Mock(),
+            _make_static_vision=Mock(),
+            _make_image_decoder_parts=Mock(),
+        )
+        with patch.object(LiquidModelExporter, "export_onnx") as export_onnx:
+            exporter.export_onnx(validate=False, cleanup=False)
+
+        export_onnx.assert_called_once_with(validate=False, cleanup=False)
+        exporter._embed_lut_path.assert_called_once_with()
+        exporter._stage_runtime_assets.assert_called_once_with(self.tmp)
+        exporter._make_static_vision.assert_called_once_with(str(vision))
+        exporter._make_image_decoder_parts.assert_called_once_with()
+
+    def test_image_decoder_parts_follow_split_weights(self):
+        import onnx
+        import torq.models.liquid._image_prefill as image_prefill
+
+        part = _build_tiny_liquid_decoder(hidden=16, vocab=32)  # weight above the 1 KiB split size
+        exporter = self._vl_exporter(
+            _image_decoder_parts=2,
+            _dynamic_decoder=part,
+            _export_dir=self.tmp,
+            _export_paths={},
+            _verify_static_build=Mock(),
+        )
+        with patch.object(image_prefill, "build_image_decoder", return_value=part), \
+                patch.object(image_prefill, "split_image_decoder", return_value=[("A", part)]):
+            exporter._make_image_decoder_parts()
+
+        path = self.tmp / "decoder_image_2part_A.onnx"
+        self.assertEqual(exporter._export_paths, {"decoder_image_2part_A": path})
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), [path.name])
+        onnx.checker.check_model(str(path))
 
     def test_apply_post_static_patches_splits_decoder(self):
         import onnx
@@ -425,7 +464,6 @@ class LiquidVLRuntimeAssetTests(unittest.TestCase):
             _config_dict=_CONFIG,
             _conv_L_cache=_CONFIG.get("conv_L_cache", 3),
             _split_lm_head=False,
-            _simulate_bf16=False,
             _compile_vision=False,
             _vision_res=None,
         )
@@ -459,6 +497,38 @@ class LiquidVLRuntimeAssetTests(unittest.TestCase):
 
         self.assertEqual(json.loads((export_dir / "config.json").read_text()), _CONFIG)
         self.assertEqual((export_dir / "tokenizer.json").read_text(), "vl-tokenizer")
+
+    def test_export_onnx_writes_embedding_table_and_runtime_assets(self):
+        import numpy as np
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+
+        weight = np.arange(12, dtype=np.float32).reshape(4, 3)
+        graph = helper.make_graph(
+            [helper.make_node("Gather", ["weight", "input_ids"], ["inputs_embeds"])],
+            "embed",
+            [helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 2])],
+            [helper.make_tensor_value_info("inputs_embeds", TensorProto.FLOAT, [1, 2, 3])],
+            [numpy_helper.from_array(weight, "weight")],
+        )
+        export_dir = self.tmp / "export"
+        exporter = self._vl_exporter(_export_dir=export_dir, _image_decoder_parts=None)
+        onnx.save(helper.make_model(graph), str(exporter._onnx_dir / "embed_tokens.onnx"))
+
+        # Covers --dynamic-models too: the static-only post patches are not involved.
+        with patch.object(LiquidModelExporter, "export_onnx"):
+            exporter.export_onnx(validate=False)
+
+        np.testing.assert_array_equal(np.load(export_dir / "token_embeddings.npy"), weight)
+        self.assertEqual(json.loads((export_dir / "config.json").read_text()), _CONFIG)
+        self.assertEqual((export_dir / "tokenizer.json").read_text(), "vl-tokenizer")
+
+    def test_vision_res_without_source_encoder_fails_before_decoder_export(self):
+        exporter = self._vl_exporter(_vision_res=128, _load_decoder=Mock())
+
+        with self.assertRaisesRegex(FileNotFoundError, "vision_encoder.onnx"):
+            exporter._load_onnx()
+        exporter._load_decoder.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

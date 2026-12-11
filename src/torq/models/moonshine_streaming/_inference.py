@@ -37,9 +37,8 @@ class MoonshineStreaming:
     (``current_len`` input). Warmup (discarding outputs while the right-context
     ``features_buffer`` fills) and KV accumulation are managed here on the host.
 
-    Model dimensions and I/O dtypes are derived from the ONNX graphs, so the same
-    runner drives both the float and the dtype-converted (bf16) exports — the feed
-    buffers and the host-side LUTs simply track the model's I/O dtype.
+    Feed buffers and host-side LUTs follow the dimensions and I/O dtypes
+    declared by the ONNX graphs.
     """
 
     def __init__(

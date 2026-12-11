@@ -15,7 +15,6 @@ DEFAULT_DEC_TOK_PER_SEC: Final[int] = 6
 DEFAULT_MODEL_SIZE: Final[str] = "tiny"
 MODEL_SIZES: Final[list[str]] = ["tiny", "small", "medium"]
 ONNX_DTYPES: Final[list[str]] = ["float"]
-OPTIMUM_DTYPES: Final[list[str]] = ["fp32", "fp16", "bf16"]
 
 STATIC_MODEL_COMPONENTS: Final[list[str]] = [
     "encoder",
@@ -46,8 +45,7 @@ def add_moonshine_streaming_export_args(parser: argparse.ArgumentParser):
     )
     add_onnx_args(
         parser,
-        model_dtypes=ONNX_DTYPES + OPTIMUM_DTYPES,
-        convert_dtypes=True,
+        model_dtypes=ONNX_DTYPES + ["fp32", "fp16"],
         allow_no_opt=False,
         extract_embeddings=True,
     )

@@ -10,7 +10,7 @@ Voice-Filter speaker embedder) for the Torq compiler with a single fixed
 pipeline:
 
 ```
-FP32 ONNX  ->  simplified FP32 ONNX  ->  (verify equivalence)  ->  BF16 ONNX
+FP32 ONNX  ->  simplified FP32 ONNX  ->  (verify equivalence)  ->  prepared FP32 ONNX
 ```
 
 There is one entry point (`prepare`), one fixed sequence of value-preserving
@@ -22,7 +22,7 @@ filenames, but the preparation pipeline stays the same.
 
 ```bash
 # Auto-fetch source ONNX file(s) from HuggingFace using the recipe's repo_id.
-# Passing a directory keeps each source filename stem and appends _torq_bf16.
+# Passing a directory keeps each source filename stem and appends _torq.
 python -m torq.models.synaptics_audio voice_filter .
 
 # Convert the Voice-Filter speaker embedder. This recipe pins feats to
@@ -43,7 +43,7 @@ from torq.models.synaptics_audio.prepare import prepare
 # Auto-fetch from HF, writing one output per declared source filename:
 prepare(BY_KEY["voice_filter"], Path("."))
 
-# With an explicit source path, writing ./local_fp32_torq_bf16.onnx:
+# With an explicit source path, writing ./local_fp32_torq.onnx:
 prepare(
     BY_KEY["voice_filter"],
     Path("."),
@@ -87,10 +87,7 @@ both the source FP32 model and the simplified FP32 model on the same random
 inputs (seeded, shapes from the recipe) via `onnxruntime` CPU and asserts the
 outputs match within tight FP32 tolerances (`atol=1e-5`, `rtol=1e-4`).
 
-This is the **safety net** that catches any pass that is not value-preserving.
-BF16 numeric loss is a separate concern and is **not** verified here -- it is
-the responsibility of `torq.lab.model_tools.dtype_conversion.onnx`
-(torq-compiler), which is invoked afterwards to do the FP32 -> BF16 conversion.
+Compile the prepared ONNX with `--torq-convert-dtypes` to narrow internal dtypes. Add `--torq-convert-io-dtype` when the runtime expects narrowed model I/O.
 
 ## Recipes
 

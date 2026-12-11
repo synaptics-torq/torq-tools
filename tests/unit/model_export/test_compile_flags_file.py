@@ -250,17 +250,6 @@ def test_quantized_variant_snapshot_includes_dynamic_quantize_flags(tmp_path):
     assert snapshot["flags"] == ["--a", "--b"]
 
 
-def test_converted_variant_snapshot_has_base_flags_only(tmp_path):
-    exporter = _exporter(tmp_path, convert_dtypes=True)
-    exporter._compile_flags_file = lambda: _flags_file(tmp_path, ["--a"], ["--b"])
-    exporter.convert_models()
-
-    snapshot = json.loads(
-        (Path(exporter._convert_dir) / COMPILE_FLAGS_FILE).read_text()
-    )
-    assert snapshot["flags"] == ["--a"]
-
-
 def _fake_compile(monkeypatch) -> list:
     calls = []
 
