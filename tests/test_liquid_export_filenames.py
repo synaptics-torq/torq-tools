@@ -397,6 +397,19 @@ class LiquidVLSplitLMHeadTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), [path.name])
         onnx.checker.check_model(str(path))
 
+    def test_dynamic_quantize_skips_image_decoder_parts(self):
+        parts = ["decoder_image_2part_A", "decoder_image_2part_B"]
+        components = [DECODER, VISION, "vision_encoder_128", "lm_head", *parts]
+        exporter = self._vl_exporter(
+            _compile_vision=False,
+            _vision_res=128,
+            _export_paths={c: self.tmp / f"{c}.onnx" for c in components},
+        )
+        with patch.object(LiquidModelExporter, "dynamic_quantize_models") as quantize:
+            exporter.dynamic_quantize_models(skip=["lm_head"])
+
+        self.assertEqual(quantize.call_args.kwargs["skip"], ["lm_head", VISION, *parts])
+
     def test_apply_post_static_patches_splits_decoder(self):
         import onnx
 
