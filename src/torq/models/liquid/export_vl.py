@@ -56,6 +56,7 @@ from ...model_export.onnx import (
 DECODER = "decoder_model_merged"
 DECODER_PREFILL = "decoder_model_merged_prefill"
 VISION = "vision_encoder"
+IMAGE_DECODER = "decoder_image"
 EMBED_FILE = "embed_tokens.onnx"
 
 # HuggingFace repo for config / tokenizer.  The text tower is architecturally
@@ -599,7 +600,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
             self._propagate_static_shapes,
         )
         for label, part in split_image_decoder(full, n):
-            name = f"decoder_image_{n}part_{label}"
+            name = f"{IMAGE_DECODER}_{n}part_{label}"
             path = self._export_dir / f"{name}.onnx"
             # Saved after the base export_onnx settled the layout: use the final one directly.
             save_onnx(part, path, split=self._split_weights)
@@ -701,13 +702,15 @@ class LiquidVLModelExporter(LiquidModelExporter):
         analyze_nodes: bool = False,
         **quantize_kwargs,
     ):
-        """Quantize with the dynamic vision encoder skipped by default.
+        """Quantize with the dynamic vision encoder and the image-prefill parts
+        skipped by default.
 
         The vision encoder is a CPU/ORT component: without ``--compile-vision``
         / ``--vision-res`` it is never compiled, and ORT's quantizer
         pre-processing (symbolic shape inference) crashes on its unresolved
-        dynamic SigLIP shapes — so quantizing it can only fail. An explicit
-        ``--dynamic-quantization-skip-model`` still controls the rest.
+        dynamic SigLIP shapes — so quantizing it can only fail. The image-prefill
+        parts stay fp32, as they were when they were built after quantization.
+        An explicit ``--dynamic-quantization-skip-model`` still controls the rest.
         """
         skip = list(skip or [])
         if VISION not in skip and (not self._compile_vision or self._vision_res):
@@ -715,6 +718,10 @@ class LiquidVLModelExporter(LiquidModelExporter):
                 "(ONNX-quantize) Skipping '%s' (not compiled in this run)", VISION,
             )
             skip.append(VISION)
+        parts = [c for c in self._export_paths if c.startswith(IMAGE_DECODER) and c not in skip]
+        if parts:
+            self._logger.info("(ONNX-quantize) Skipping the image-prefill parts %s", parts)
+            skip += parts
         return super().dynamic_quantize_models(
             quantize_dir=quantize_dir, skip=skip, analyze_nodes=analyze_nodes,
             **quantize_kwargs,

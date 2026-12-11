@@ -52,7 +52,7 @@ Use `--skip-torq` to generate the ONNX components without compiling them.
 | `--vision-res {128,256}` | Build a static vision encoder: 128 produces 16 image tokens; 256 produces 64 |
 | `--image-decoder-parts [N]` | Build a 64-image-token prefill decoder split into 2, 3 or 5 layer parts; a bare flag selects 2 |
 | `--compile-vision` | Attempt to compile the dynamic source encoder directly; experimental, prefer `--vision-res` |
-| `--dynamic-quantize` | Dynamically quantize decoder components; the dynamic vision encoder is skipped unless vision compilation is requested |
+| `--dynamic-quantize` | Dynamically quantize the compiled components except the image-prefill parts; the dynamic vision encoder is skipped unless `--compile-vision` compiles it |
 | `--keep-conv1d` | Keep the original Conv1D operators for CPU/ONNX Runtime targets |
 
 ## Output and deployment
