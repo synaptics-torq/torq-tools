@@ -38,7 +38,7 @@ import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 from torq.utils.logging import configure_logging
-from torq.utils.onnx import check_dynamic_shapes
+from torq.utils.onnx import check_dynamic_shapes, save_onnx
 
 from .export import (
     LiquidModelExporter,
@@ -330,9 +330,12 @@ class LiquidVLModelExporter(LiquidModelExporter):
         return super()._export_path_for_component(component)
 
     def _load_onnx(self) -> dict[str, onnx.ModelProto]:
+        vision_path = self._onnx_dir / f"{VISION}.onnx"
+        if self._vision_res and not vision_path.exists():
+            # Fail before the long decoder export: --vision-res builds from this file.
+            raise FileNotFoundError(f"`--vision-res` needs the source vision encoder '{vision_path}'")
         components: dict[str, onnx.ModelProto] = {DECODER: self._load_decoder()}
 
-        vision_path = self._onnx_dir / f"{VISION}.onnx"
         if vision_path.exists():
             self._logger.info("Loading vision encoder '%s'...", vision_path)
             components[VISION] = onnx.load(vision_path, load_external_data=True)
@@ -573,6 +576,10 @@ class LiquidVLModelExporter(LiquidModelExporter):
 
     def export_onnx(self, validate: bool = True, cleanup: bool = True):
         super().export_onnx(validate=validate, cleanup=cleanup)
+        # Host-side runtime files sit next to the exported components, where dynamic
+        # quantization and export_torq pick them up (the static path also stages them per patch).
+        self._embed_lut_path()
+        self._stage_runtime_assets(self._export_dir)
         if self._vision_res:
             self._make_static_vision(str(self._export_paths[VISION]))
         if self._image_decoder_parts:
@@ -594,7 +601,8 @@ class LiquidVLModelExporter(LiquidModelExporter):
         for label, part in split_image_decoder(full, n):
             name = f"decoder_image_{n}part_{label}"
             path = self._export_dir / f"{name}.onnx"
-            self._save_component_model(part, path)
+            # Saved after the base export_onnx settled the layout: use the final one directly.
+            save_onnx(part, path, split=self._split_weights)
             self._verify_static_build(name, path)
             self._export_paths[name] = path
             self._logger.info("(image-decoder) part %s: %d outputs -> %s",

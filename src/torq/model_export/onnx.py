@@ -207,14 +207,23 @@ class OnnxModelExporterBase(ABC):
                     "(Torq-export) Staged '%s' (%s) -> '%s'", npy.name, data.dtype, dst
                 )
 
-    def _stage_compiled_assets(self, roots: set[Path], compiler_args: list[str]) -> None:
+    @staticmethod
+    def _compiler_flag_enabled(compiler_args: list[str], flag: str) -> bool:
+        """Read a boolean torq-compile flag (off by default); the last occurrence wins."""
         for option in reversed(compiler_args):
             name, _, value = option.partition("=")
-            if name.lstrip("-") == "torq-convert-io-dtype":
-                if value.lower() in ("", "true", "1"):
-                    self._stage_runtime_dtype_artefacts(roots)
-                    return
-                break
+            if name.startswith("-") and name.lstrip("-") == flag:
+                return value.lower() in ("", "true", "1")
+        return False
+
+    def _stage_compiled_assets(self, roots: set[Path], compiler_args: list[str]) -> None:
+        # --torq-convert-io-dtype acts only inside the --torq-convert-dtypes pass.
+        if all(
+            self._compiler_flag_enabled(compiler_args, flag)
+            for flag in ("torq-convert-dtypes", "torq-convert-io-dtype")
+        ):
+            self._stage_runtime_dtype_artefacts(roots)
+            return
         for root in sorted(roots):
             self._copy_runtime_assets(self._torq_dir, root)
 

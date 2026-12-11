@@ -48,7 +48,7 @@ def test_runtime_assets_survive_all_export_stages(tmp_path, monkeypatch, static,
     monkeypatch.setattr(me, "export_torq", lambda *args, **kwargs: None)
     exporter.export_onnx(validate=False)
     exporter.dynamic_quantize_models(skip=["model"])
-    flags = ["--torq-convert-io-dtype=1"]
+    flags = ["--torq-convert-dtypes", "--torq-convert-io-dtype=1"]
     if not convert_io:
         flags.append("--torq-convert-io-dtype=false")
     exporter.export_torq(torq_compile_args=flags)

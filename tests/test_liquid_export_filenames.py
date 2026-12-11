@@ -360,7 +360,10 @@ class LiquidVLSplitLMHeadTests(unittest.TestCase):
         exporter = self._vl_exporter(
             _vision_res=128,
             _image_decoder_parts=2,
+            _export_dir=self.tmp,
             _export_paths={VISION: vision},
+            _embed_lut_path=Mock(),
+            _stage_runtime_assets=Mock(),
             _make_static_vision=Mock(),
             _make_image_decoder_parts=Mock(),
         )
@@ -368,8 +371,31 @@ class LiquidVLSplitLMHeadTests(unittest.TestCase):
             exporter.export_onnx(validate=False, cleanup=False)
 
         export_onnx.assert_called_once_with(validate=False, cleanup=False)
+        exporter._embed_lut_path.assert_called_once_with()
+        exporter._stage_runtime_assets.assert_called_once_with(self.tmp)
         exporter._make_static_vision.assert_called_once_with(str(vision))
         exporter._make_image_decoder_parts.assert_called_once_with()
+
+    def test_image_decoder_parts_follow_split_weights(self):
+        import onnx
+        import torq.models.liquid._image_prefill as image_prefill
+
+        part = _build_tiny_liquid_decoder(hidden=16, vocab=32)  # weight above the 1 KiB split size
+        exporter = self._vl_exporter(
+            _image_decoder_parts=2,
+            _dynamic_decoder=part,
+            _export_dir=self.tmp,
+            _export_paths={},
+            _verify_static_build=Mock(),
+        )
+        with patch.object(image_prefill, "build_image_decoder", return_value=part), \
+                patch.object(image_prefill, "split_image_decoder", return_value=[("A", part)]):
+            exporter._make_image_decoder_parts()
+
+        path = self.tmp / "decoder_image_2part_A.onnx"
+        self.assertEqual(exporter._export_paths, {"decoder_image_2part_A": path})
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), [path.name])
+        onnx.checker.check_model(str(path))
 
     def test_apply_post_static_patches_splits_decoder(self):
         import onnx
@@ -471,6 +497,38 @@ class LiquidVLRuntimeAssetTests(unittest.TestCase):
 
         self.assertEqual(json.loads((export_dir / "config.json").read_text()), _CONFIG)
         self.assertEqual((export_dir / "tokenizer.json").read_text(), "vl-tokenizer")
+
+    def test_export_onnx_writes_embedding_table_and_runtime_assets(self):
+        import numpy as np
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+
+        weight = np.arange(12, dtype=np.float32).reshape(4, 3)
+        graph = helper.make_graph(
+            [helper.make_node("Gather", ["weight", "input_ids"], ["inputs_embeds"])],
+            "embed",
+            [helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 2])],
+            [helper.make_tensor_value_info("inputs_embeds", TensorProto.FLOAT, [1, 2, 3])],
+            [numpy_helper.from_array(weight, "weight")],
+        )
+        export_dir = self.tmp / "export"
+        exporter = self._vl_exporter(_export_dir=export_dir, _image_decoder_parts=None)
+        onnx.save(helper.make_model(graph), str(exporter._onnx_dir / "embed_tokens.onnx"))
+
+        # Covers --dynamic-models too: the static-only post patches are not involved.
+        with patch.object(LiquidModelExporter, "export_onnx"):
+            exporter.export_onnx(validate=False)
+
+        np.testing.assert_array_equal(np.load(export_dir / "token_embeddings.npy"), weight)
+        self.assertEqual(json.loads((export_dir / "config.json").read_text()), _CONFIG)
+        self.assertEqual((export_dir / "tokenizer.json").read_text(), "vl-tokenizer")
+
+    def test_vision_res_without_source_encoder_fails_before_decoder_export(self):
+        exporter = self._vl_exporter(_vision_res=128, _load_decoder=Mock())
+
+        with self.assertRaisesRegex(FileNotFoundError, "vision_encoder.onnx"):
+            exporter._load_onnx()
+        exporter._load_decoder.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

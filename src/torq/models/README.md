@@ -74,7 +74,7 @@ Model guides show the exact directory trees. Topology selectors such as vocabula
 
 The shared exporter puts `.vmfb` and imported `.mlir` files in that variant's `compiled/` directory. The `.mlir` files are diagnostic artifacts and are unnecessary on the board. Qwen uses its own Torq output layout, shown in its guide.
 
-Configuration, tokenizer files, chat templates, embeddings and vocabulary tables accompany the variants. When compiler flags include `--torq-convert-io-dtype`, `compiled/` receives runtime-dtype tables (bf16 embeddings and int32 token IDs); variant-root tables retain the host ONNX dtype. Ship the tables beside the VMFB that consumes them.
+Configuration, tokenizer files, chat templates, embeddings and vocabulary tables accompany the variants. When compiler flags include `--torq-convert-dtypes` and `--torq-convert-io-dtype`, `compiled/` receives runtime-dtype tables (bf16 embeddings and int32 token IDs); variant-root tables retain the host ONNX dtype. Ship the tables beside the VMFB that consumes them.
 
 ## Batched prefill
 
@@ -99,6 +99,8 @@ The exporters reject BF16 source ONNX, and Moonshine and Moonshine Streaming hav
 ## Standalone weight quantization
 
 Quantization can also be a **separate step** applied to the fp32 static ONNX, using the `torq-quantize-model` tool from the `torq-compiler` dependency (`torq.lab.quantization.onnx`; see the torq-compiler user manual for the full flag reference). It quantizes MatMul weights to int8 or int4 and can emit a DequantizeLinear (DQL) model or bake the quantization error into fp32 weights.
+
+This section needs torq-compiler 3.0.0 or later. With the pinned 2.3.0, `--dequantize-weights` writes a bf16 model, and a quantization config leaves a layer unquantized with `{"bits": 16}` (bf16 weights) instead of `null`.
 
 ### 1. Export the fp32 static ONNX (quantization input)
 
@@ -162,7 +164,7 @@ python -m torq.utils.compile transformer_mixed_dequantized.onnx -o transformer.v
 
 In a torq-compiler-only environment (no torq-tools), invoke `torq-compile` with each flag from `compile_flags.json` in the export dir.
 
-When the saved flags include `--torq-convert-io-dtype`, a standalone compile also needs matching runtime tables (see [runtime assets](#output-variants-and-runtime-assets)). It does not stage them as the export pipeline does. To convert tables manually:
+When the saved flags include `--torq-convert-dtypes` and `--torq-convert-io-dtype`, a standalone compile also needs matching runtime tables (see [runtime assets](#output-variants-and-runtime-assets)). It does not stage them as the export pipeline does. To convert tables manually:
 
 ```sh
 python -c "import numpy as np, ml_dtypes; np.save('token_embeddings.npy', np.load('token_embeddings.npy').astype(ml_dtypes.bfloat16)); np.save('token_id_lut.npy', np.load('token_id_lut.npy').astype(np.int32))"
