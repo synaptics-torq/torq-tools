@@ -10,7 +10,6 @@ from typing import Literal, Final
 
 import onnx
 import numpy as np
-import ml_dtypes
 import torch
 from datasets import load_dataset, Audio
 from tokenizers import Tokenizer
@@ -415,7 +414,6 @@ class MoonshineStreamingExporter(OnnxModelExporterBase):
         models_dir: str | os.PathLike = "models",
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
-        convert_dtypes: bool = False,
         skip_export: list[str] | None = None,
         split_weights: bool = False,
         **edit_args,
@@ -459,7 +457,6 @@ class MoonshineStreamingExporter(OnnxModelExporterBase):
             self._config,
             Path(models_dir) / self._hf_repo,
             show_model_info=show_model_info,
-            convert_dtypes=convert_dtypes,
             opt_configs=opt_configs,
             skip_export=skip_export,
             split_weights=split_weights,
@@ -470,7 +467,7 @@ class MoonshineStreamingExporter(OnnxModelExporterBase):
         # graph: (chunk_len, max_tokens) shape the encoder/decoder caches, while
         # extract_embeddings and export_attention change the decoder's I/O. All four go
         # into the source-dir key so changing any of them forces a fresh export instead
-        # of silently reusing a stale source. The export/convert/torq dirs follow the
+        # of silently reusing a stale source. The export and Torq dirs follow the
         # shared convention used by the other model exporters.
         source_tag = f"c{self._chunk_len}_t{self._max_tokens}"
         if self._extract_embeddings:
@@ -487,15 +484,11 @@ class MoonshineStreamingExporter(OnnxModelExporterBase):
         quantize_dir = (
             self._models_dir / "export" / "quantized" / "static"
         )
-        convert_dir = (
-            self._models_dir / "export" / "converted" / "static"
-        )
         # Compiled artifacts live in the variant that is actually compiled
         # (see the base class contract for _setup_dirs).
-        variant_dir = convert_dir if self._convert_dtypes else (
-            quantize_dir if self._dynamic_quantize else export_dir)
+        variant_dir = quantize_dir if self._dynamic_quantize else export_dir
         torq_dir = variant_dir / "compiled"
-        return onnx_dir, export_dir, quantize_dir, convert_dir, torq_dir
+        return onnx_dir, export_dir, quantize_dir, torq_dir
 
     def _generate_source_onnx(self):
         from huggingface_hub import snapshot_download
@@ -797,36 +790,6 @@ class MoonshineStreamingExporter(OnnxModelExporterBase):
         if validate:
             self.validate_onnx()
 
-    def convert_models(
-        self,
-        convert_dir: str | os.PathLike | None = None,
-        preserve_io: bool = False,
-        skip: list[str] | None = None,
-    ):
-        # The converted models take bf16 ``position_embeddings`` / ``inputs_embeds``,
-        # so the host-side LUTs must be bf16 too
-        # The base converter loads each .npy, casts to the target dtype, and writes it into the
-        # converted dir. Unless ``--preserve-io-dtypes`` keeps the I/O float.
-        external_data = []
-        if not preserve_io:
-            external_data = [
-                (self._export_dir / fname, np.dtype(ml_dtypes.bfloat16))
-                for fname in self.EMBEDDING_SIDECARS
-                if (self._export_dir / fname).exists()
-            ]
-        super().convert_models(
-            convert_dir=convert_dir,
-            preserve_io=preserve_io,
-            skip=skip,
-            external_data=external_data,
-        )
-        # If I/O dtypes were preserved, copy the LUTs verbatim instead.
-        embed_to_copy = self.EMBEDDING_SIDECARS if preserve_io else ()
-        for fname in self.METADATA_SIDECARS + embed_to_copy:
-            src = self._export_dir / fname
-            if src.exists():
-                shutil.copy2(src, self._convert_dir / fname)
-
     def validate_onnx(self, n_iters: int = 5):
         self._logger.info("Validating exported streaming ONNX models...")
         runner = MoonshineStreaming.from_onnx(
@@ -890,7 +853,6 @@ def export_moonshine_streaming_from_args(args: argparse.Namespace):
         chunk_len=args.chunk_len,
         models_dir=args.models_dir,
         show_model_info=args.show_model_info,
-        convert_dtypes=args.convert_dtypes,
         skip_export=args.skip_export,
         split_weights=args.split_weights,
     )
@@ -899,8 +861,6 @@ def export_moonshine_streaming_from_args(args: argparse.Namespace):
         print(render_graph_edit_plan(exporter.describe_graph_edits()))
         return
     exporter.export_onnx(validate=not args.skip_validation, cleanup=not args.no_onnx_cleanup)
-    if args.convert_dtypes:
-        exporter.convert_models(preserve_io=args.preserve_io_dtypes)
     if args.skip_torq is None or "all" not in args.skip_torq:
         exporter.export_torq(
             torq_compile_args=args.compile_flags or [],

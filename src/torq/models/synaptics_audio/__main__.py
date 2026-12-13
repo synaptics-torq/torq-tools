@@ -33,8 +33,8 @@ def main(argv: list[str] | None = None) -> int:
         "dst",
         type=Path,
         help=(
-            "Destination Torq-ready BF16 ONNX path, or an output directory. "
-            "Directories write <source-stem>_torq_bf16.onnx."
+            "Destination Torq-ready FP32 ONNX path, or an output directory. "
+            "Directories write <source-stem>_torq.onnx."
         ),
     )
     parser.add_argument(

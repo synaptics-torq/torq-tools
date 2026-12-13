@@ -13,8 +13,8 @@ from ...graph_edit.edits.arithmetic import DecomposeLayerNormalization
 # Finite sentinel for blocked attention entries, matching MaskFutureAttentionScores.
 # transformers' eager mask interface materializes blocked entries as -finfo(min),
 # which the static encoder export bakes into fp32 constants; the sentinels then
-# exceed the bf16 converter's max_float guard (|value| <= 1e9) and --convert-dtypes
-# fails. -1e9 zeroes the same softmax outputs and converts cleanly to bf16/int32.
+# can overflow bf16 when the compiler narrows them.
+# -1e9 zeroes the same softmax outputs and fits in bf16.
 _ATTN_BLOCK_BIAS = -1e9
 
 

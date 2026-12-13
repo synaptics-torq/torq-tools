@@ -11,7 +11,6 @@ from ...graph_edit.harness import add_graph_edit_harness_args
 DEFAULT_MODEL_SIZE: Final[str] = "270m"
 DEFAULT_GEN_TOKENS: Final[int] = 256
 DEFAULT_IS_INSTRUCT: Final[bool] = False
-OPTIMUM_DTYPES: Final[list[str]] = ["fp32", "fp16", "bf16"]
 MODEL_SIZES: Final[list[str]] = ["270m", "1b"]
 TRIM_VOCAB_GROUPS: Final[list[str]] = ["latin", "punct", "digits", "digits-non-latin", "other"]
 # The hosted GPTQ INT4 weights belong to this source only (270m, instruct).
@@ -47,8 +46,8 @@ def add_gemma3_export_args(parser: argparse.ArgumentParser):
         "--weight-quantization",
         choices=["int4", "int8", "none"],
         default="int4",
-        help="Quantize the MatMul weights to INT4 or INT8 in blocks of 32; the activations "
-             "stay bf16 (W4A16 / W8A16). 'none' keeps the float weights. --dynamic-quantize "
+        help="Quantize the MatMul weights to INT4 or INT8 in blocks of 32. The compiled activations "
+             "use bf16 (W4A16 / W8A16). 'none' keeps the float weights. --dynamic-quantize "
              "turns it off (default: %(default)s)"
     )
     parser.add_argument(
@@ -77,7 +76,6 @@ def add_gemma3_export_args(parser: argparse.ArgumentParser):
     add_onnx_args(
         parser,
         dynamic_quantize=True,
-        convert_dtypes=True,
         allow_no_opt=False,
         extract_embeddings=True,
         dynamic_models=True,

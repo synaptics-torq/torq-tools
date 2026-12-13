@@ -9,7 +9,6 @@ from typing import Literal
 import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
-import ml_dtypes
 from transformers import AutoConfig
 
 from . import add_smollm2_export_args
@@ -40,7 +39,6 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
         dynamic_quantize: bool = False,
-        convert_dtypes: bool = False,
         split_weights: bool = False,
     ):
         self._instruct_model = instruct_model
@@ -64,7 +62,6 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             Path(models_dir) / self._hf_repo,
             show_model_info=show_model_info,
             dynamic_quantize=dynamic_quantize,
-            convert_dtypes=convert_dtypes,
             split_weights=split_weights,
             opt_configs={"model": ORTOptimizerConfig(
                 num_heads=self._config.num_attention_heads,
@@ -73,7 +70,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
         )
 
     def _setup_dirs(self) -> list[Path]:
-        onnx_dir, export_dir, quantize_dir, convert_dir, torq_dir = [None] * 5
+        onnx_dir, export_dir, quantize_dir, torq_dir = [None] * 4
         if self._onnx_source_dir is not None:
             onnx_dir = self._onnx_source_dir
         else:
@@ -86,13 +83,11 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
         root = self._models_dir / "export"
         export_dir = root / self._model_dtype / suffix
         quantize_dir = root / "quantized" / suffix
-        convert_dir = root / "converted" / suffix
         # Compiled artifacts live in the variant that is actually compiled
         # (see the base class contract for _setup_dirs).
-        variant_dir = convert_dir if self._convert_dtypes else (
-            quantize_dir if self._dynamic_quantize else export_dir)
+        variant_dir = quantize_dir if self._dynamic_quantize else export_dir
         torq_dir = variant_dir / "compiled"
-        return onnx_dir, export_dir, quantize_dir, convert_dir, torq_dir
+        return onnx_dir, export_dir, quantize_dir, torq_dir
 
     def _load_onnx(self) -> dict[str, onnx.ModelProto]:
         model_path = self._onnx_dir /  "model.onnx"
@@ -260,19 +255,6 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             n_iters=n_iters,
         )
 
-    def convert_models(
-        self, 
-        convert_dir: str | os.PathLike | None = None,
-        preserve_io: bool = False,
-    ):
-        return super().convert_models(
-            convert_dir=convert_dir,
-            preserve_io=preserve_io,
-            external_data=[
-                (self._export_paths["model"].parent / "token_embeddings.npy", np.dtype(ml_dtypes.bfloat16))
-            ]
-        )
-
 def export_smollm2_from_args(args: argparse.Namespace):
     configure_logging(args.logging)
     exporter = SmolLM2ModelExporter(
@@ -285,7 +267,6 @@ def export_smollm2_from_args(args: argparse.Namespace):
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
         dynamic_quantize=args.dynamic_quantize,
-        convert_dtypes=args.convert_dtypes,
         split_weights=args.split_weights,
     )
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
@@ -300,8 +281,6 @@ def export_smollm2_from_args(args: argparse.Namespace):
             uint8_weights=args.dynamic_quantize_uint8_weights,
             per_tensor=args.dynamic_quantize_per_tensor,
         )
-    if args.convert_dtypes:
-        exporter.convert_models(preserve_io=args.preserve_io_dtypes)
     if not args.skip_torq:
         exporter.export_torq(
             torq_compile_args=args.compile_flags or [],

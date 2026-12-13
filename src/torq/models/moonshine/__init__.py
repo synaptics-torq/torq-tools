@@ -16,7 +16,7 @@ DEFAULT_DEC_TOK_PER_SEC: Final[int] = 6
 DEFAULT_MODEL_SIZE: Final[str] = "tiny"
 MODEL_SIZES: Final[list[str]] = ["base", "tiny"]
 ONNX_DTYPES: Final[list[str]] = ["float", "quantized", "quantized_4bit"]
-OPTIMUM_DTYPES: Final[list[str]] = ["fp32", "fp16", "bf16"]
+OPTIMUM_DTYPES: Final[list[str]] = ["fp32", "fp16"]
 STATIC_MODEL_COMPONENTS: Final[list[str]] = ["encoder", "decoder"]
 DEFAULT_CONV_KERNEL_SIZES: Final[list[int]] = [127, 7, 3]
 DEFAULT_CONV_STRIDES: Final[list[int]] = [64, 3, 2]
@@ -46,7 +46,6 @@ def add_moonshine_export_args(parser: argparse.ArgumentParser):
     add_onnx_args(
         parser,
         model_dtypes=ONNX_DTYPES + OPTIMUM_DTYPES,
-        convert_dtypes=True,
         allow_no_opt=False,
         extract_embeddings=True,
         dynamic_models=True,

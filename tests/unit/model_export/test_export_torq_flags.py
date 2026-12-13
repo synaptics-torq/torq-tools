@@ -73,7 +73,7 @@ def test_convert_io_flag_stages_runtime_dtype_artefacts(tmp_path, monkeypatch):
     np.save(exporter.export_dir / "token_embeddings.npy", lut)
     np.save(exporter.export_dir / "pos_ids.npy", np.arange(4, dtype=np.int64))
 
-    exporter.export_torq(torq_compile_args=["--torq-convert-io-dtype"])
+    exporter.export_torq(torq_compile_args=["--torq-convert-dtypes", "--torq-convert-io-dtype"])
 
     compiled = exporter.export_dir / "compiled"
     expected = tmp_path / "expected.npy"
@@ -84,14 +84,24 @@ def test_convert_io_flag_stages_runtime_dtype_artefacts(tmp_path, monkeypatch):
     assert np.load(exporter.export_dir / "pos_ids.npy").dtype == np.int64
 
 
-def test_artefact_staging_preserves_dtype_without_the_io_flag(tmp_path, monkeypatch):
-    """Internal weight conversion (--torq-convert-dtypes) leaves the vmfb I/O
-    fp32, so runtime tables are staged without dtype conversion."""
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--torq-convert-dtypes"],
+        ["--torq-convert-io-dtype"],
+        ["--torq-convert-dtypes", "--torq-convert-io-dtype", "--torq-convert-dtypes=false"],
+    ],
+)
+def test_artefact_staging_preserves_dtype_unless_both_convert_flags_are_on(
+    tmp_path, monkeypatch, flags
+):
+    """The vmfb I/O stays fp32 unless --torq-convert-dtypes runs with
+    --torq-convert-io-dtype, so runtime tables are staged without dtype conversion."""
     _fake_compile(monkeypatch)
     exporter = _exporter(tmp_path)
     np.save(exporter.export_dir / "token_embeddings.npy", np.zeros((2, 4), dtype=np.float32))
 
-    exporter.export_torq(torq_compile_args=["--torq-convert-dtypes"])
+    exporter.export_torq(torq_compile_args=flags)
 
     staged = np.load(exporter.export_dir / "compiled" / "token_embeddings.npy")
     assert staged.dtype == np.float32

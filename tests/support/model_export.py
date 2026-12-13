@@ -13,14 +13,14 @@ class StubExporter(OnnxModelExporterBase):
     download and multi-GB ONNX read.
     """
 
-    def __init__(self, root, components, dynamic_quantize=False, convert_dtypes=False, split_weights=False):
+    def __init__(self, root, components, dynamic_quantize=False, split_weights=False):
         self._root = Path(root)
         self._stub_components = dict(components)
         self.setup_calls = 0
         self.load_calls = 0
         super().__init__(
             "fp32", False, {}, self._root,
-            dynamic_quantize=dynamic_quantize, convert_dtypes=convert_dtypes, opt_configs={},
+            dynamic_quantize=dynamic_quantize, opt_configs={},
             split_weights=split_weights,
         )
 
@@ -28,14 +28,11 @@ class StubExporter(OnnxModelExporterBase):
         self.setup_calls += 1
         export_dir = self._root / "export"
         quantize_dir = self._root / "quantize"
-        convert_dir = self._root / "convert"
-        variant_dir = convert_dir if self._convert_dtypes else (
-            quantize_dir if self._dynamic_quantize else export_dir)
+        variant_dir = quantize_dir if self._dynamic_quantize else export_dir
         return (
             self._root / "source",
             export_dir,
             quantize_dir,
-            convert_dir,
             variant_dir / "compiled",
         )
 

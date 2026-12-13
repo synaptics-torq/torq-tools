@@ -4,9 +4,8 @@
 Takes the fp32 static ``model.onnx`` + ``lm_head.onnx`` produced by
 ``torq-export-model qwen --split-lm-head`` and builds fake-quantized copies whose
 MatMul weights are replaced by their INT4 dequantization
-``(q - zp) * bf16(scale)`` — exactly what the DequantizeLinear nodes of the Torq
-model compute. All variants are run teacher-forced over chat prompts with ONNX
-Runtime and compared against fp32 logits with the metrics used for Gemma 3:
+``(q - zp) * bf16(scale)`` and written back as FP32. All variants are run
+teacher-forced over chat prompts with ONNX Runtime and compared against fp32 logits with the metrics used for Gemma 3:
 KL divergence, cosine similarity, max absolute error, plus top-1 agreement.
 
 Example:

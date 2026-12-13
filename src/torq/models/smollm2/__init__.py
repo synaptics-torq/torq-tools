@@ -11,7 +11,6 @@ from ...graph_edit.harness import add_graph_edit_harness_args
 DEFAULT_MODEL_SIZE: Final[str] = "135M"
 DEFAULT_GEN_TOKENS: Final[int] = 64
 DEFAULT_IS_INSTRUCT: Final[bool] = False
-OPTIMUM_DTYPES: Final[list[str]] = ["fp32", "fp16", "bf16"]
 MODEL_SIZES: Final[list[str]] = ["135M", "360M", "1.7B"]
 
 
@@ -26,7 +25,6 @@ def add_smollm2_export_args(parser: argparse.ArgumentParser):
     )
     add_onnx_args(
         parser,
-        convert_dtypes=["bf16", "fp16"],
         allow_no_opt=False,
         extract_embeddings=True,
         dynamic_models=True,

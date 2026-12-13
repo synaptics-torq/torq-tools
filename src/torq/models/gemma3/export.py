@@ -12,7 +12,6 @@ from collections.abc import Sequence
 import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
-import ml_dtypes
 from huggingface_hub import hf_hub_download
 from onnx import numpy_helper
 from tokenizers import Tokenizer
@@ -27,7 +26,7 @@ from ._trim_vocab import (
 )
 from ...graph_edit.edits import DecoderGraphEditor, PrecomputeRotaryTables
 from ...graph_edit.harness import EditSpec, GraphEditHarness, ctx, render_graph_edit_plan
-from ...model_export.onnx import OnnxModelExporterBase, ORTOptimizerConfig
+from ...model_export.onnx import DQLWeightQuantizer, OnnxModelExporterBase, ORTOptimizerConfig
 from ...model_export.validation import validate_decoder_only_onnx
 from ...model_export.hf import optimum_export_onnx, hf_download_source_model
 from ...utils.onnx import load_onnx_lazy, validate_onnx_source_dir
@@ -75,7 +74,6 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
         dynamic_quantize: bool = False,
-        convert_dtypes: bool = False,
         trim_vocab: bool = False,
         split_lm_head: bool = False,
         trim_vocab_groups: list[str] | None = None,
@@ -88,10 +86,10 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
         self._hf_repo = _resolve_hf_repo(model_size, instruct_model, hf_repo, functiongemma)
         if gptq_checkpoint is not None and weight_quantization != "int4":
             raise ValueError("--gptq-checkpoint needs --weight-quantization int4")
-        if weight_quantization is not None and (dynamic_quantize or convert_dtypes):
+        if weight_quantization is not None and dynamic_quantize:
             raise ValueError(
                 "--weight-quantization converts the model itself; do not combine it with "
-                "--dynamic-quantize or --convert-dtypes"
+                "--dynamic-quantize"
             )
         self._weight_quantization = weight_quantization
         self._gptq_checkpoint = Path(gptq_checkpoint) if gptq_checkpoint is not None else None
@@ -162,13 +160,12 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             Path(models_dir) / self._hf_repo,
             show_model_info=show_model_info,
             dynamic_quantize=dynamic_quantize,
-            convert_dtypes=convert_dtypes,
             opt_configs={"model": opt_config, "model_prefill": opt_config},
             split_weights=split_weights,
         )
 
     def _setup_dirs(self) -> list[Path]:
-        onnx_dir, export_dir, quantize_dir, convert_dir, torq_dir = [None] * 5
+        onnx_dir, export_dir, quantize_dir, torq_dir = [None] * 4
         if self._onnx_source_dir is not None:
             onnx_dir = self._onnx_source_dir
         else:
@@ -206,13 +203,11 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
         root = self._models_dir / "export" / model_type / model_topology
         export_dir = root / self._model_dtype / suffix
         quantize_dir = root / "quantized" / suffix
-        convert_dir = root / "converted" / suffix
         # Compiled artifacts live in the variant that is actually compiled
         # (see the base class contract for _setup_dirs).
-        variant_dir = convert_dir if self._convert_dtypes else (
-            quantize_dir if self._dynamic_quantize or self._weight_quantization else export_dir)
+        variant_dir = quantize_dir if self._dynamic_quantize or self._weight_quantization else export_dir
         torq_dir = variant_dir / "compiled"
-        return onnx_dir, export_dir, quantize_dir, convert_dir, torq_dir
+        return onnx_dir, export_dir, quantize_dir, torq_dir
 
     def _load_onnx(self) -> dict[str, onnx.ModelProto]:
         model_path = self._onnx_dir /  "model.onnx"
@@ -563,33 +558,16 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             **validation_kwargs,
         )
 
-    def convert_models(
-        self,
-        convert_dir: str | os.PathLike | None = None,
-        preserve_io: bool = False,
-    ):
-        external_data = [
-            (self._export_paths["model"].parent / "token_embeddings.npy", np.dtype(ml_dtypes.bfloat16)),
-        ]
-        if self._trim_vocab:
-            external_data.append((self._export_paths["model"].parent / "token_id_lut.npy", np.dtype(np.int32)))
-        return super().convert_models(
-            convert_dir=convert_dir,
-            preserve_io=preserve_io,
-            external_data=external_data
-        )
-
     def weight_quantize_models(self):
         """Quantize the MatMul weights of every component to blocks of 32 (W4A16 or W8A16).
 
-        Each weight becomes a block-wise DequantizeLinear of INT4/INT8 values with bf16 scales;
-        the activations stay bf16. With a GPTQ checkpoint (``--gptq-checkpoint``) its weights
+        Each weight becomes a block-wise DequantizeLinear of INT4/INT8 values.
+        With a GPTQ checkpoint (``--gptq-checkpoint``) its weights
         replace round-to-nearest; the vocabulary-trimmed LM head keeps the columns of
-        token_id_lut.npy. The rest of the model is converted to bf16 and int32.
+        token_id_lut.npy.
         """
         from torq.lab.quantization.onnx.weights import (
             QuantizationConfig,
-            WeightQuantizer,
             load_gptq_weights,
         )
 
@@ -607,7 +585,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
                 str(model_path), bits, " (GPTQ)" if self._gptq_checkpoint else "",
             )
             model = onnx.load(str(model_path), load_external_data=True)
-            quantizer = WeightQuantizer(skip_layers=[PrecomputeRotaryTables.TABLE_NAME])
+            quantizer = DQLWeightQuantizer(skip_layers=[PrecomputeRotaryTables.TABLE_NAME])
             matmul_info = quantizer._find_matmul_weights(model)
             precomputed = None
             if self._gptq_checkpoint is not None:
@@ -689,8 +667,6 @@ def export_gemma3_from_args(args: argparse.Namespace):
     if weight_quantization and args.dynamic_quantize:
         logger.info("--dynamic-quantize: the weights are not quantized to %s", weight_quantization)
         weight_quantization = None
-    # The weight quantization writes a bf16 model, so it replaces --convert-dtypes.
-    convert_dtypes = args.convert_dtypes and weight_quantization is None
     gptq_checkpoint = _resolve_gptq_checkpoint(args, weight_quantization)
     exporter = Gemma3ModelExporter(
         args.model_size,
@@ -706,7 +682,6 @@ def export_gemma3_from_args(args: argparse.Namespace):
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
         dynamic_quantize=args.dynamic_quantize,
-        convert_dtypes=convert_dtypes,
         trim_vocab=args.trim_vocab,
         split_lm_head=args.split_lm_head,
         trim_vocab_groups=args.trim_vocab_groups,
@@ -729,8 +704,6 @@ def export_gemma3_from_args(args: argparse.Namespace):
         )
     if weight_quantization:
         exporter.weight_quantize_models()
-    if convert_dtypes:
-        exporter.convert_models(preserve_io=args.preserve_io_dtypes)
     if not args.skip_torq:
         exporter.export_torq(
             torq_compile_args=args.compile_flags or [],

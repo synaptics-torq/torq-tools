@@ -2,7 +2,7 @@
 
 See the [model export guide](../README.md) for setup, common flags, compiler configuration, output variants and cache behavior.
 
-End-to-end recipe to take an `LiquidAI/LFM2.5-*-ONNX` source model — **350M** (default) or **230M** — from HuggingFace, produce a Torq-ready bf16 ONNX, and compile it to a vmfb for the SL2610. Pass `--model-size 230m` for the smaller model.
+End-to-end recipe to take an `LiquidAI/LFM2.5-*-ONNX` source model — **350M** (default) or **230M** — from HuggingFace, produce a Torq-ready fp32 ONNX, and compile it to a vmfb for the SL2610. Pass `--model-size 230m` for the smaller model.
 
 > For the vision-language model **LFM2-VL-450M** (three ONNX components: decoder + vision encoder + embed_tokens), see [`README_VL.md`](README_VL.md). Its `torq-export-model liquid-vl` subcommand reuses this decoder pipeline.
 
@@ -50,7 +50,7 @@ cd torq-tools-dev
 torq-export-model liquid --models-dir models
 ```
 
-The command produces the static split-lm-head ONNX set (embedding extraction and a 64-token batched prefill on) and then compiles it to a vmfb under `export/split_lm_head/fp32/static/compiled/`. Pass `--convert-dtypes` to compile the converted bf16 variant instead (the VMFB is dtype-converted by the compiler either way). Pass `--skip-torq` to stop at the ONNX.
+The command produces the static split-lm-head ONNX set (embedding extraction and a 64-token batched prefill on) and then compiles it to a vmfb under `export/split_lm_head/fp32/static/compiled/`. The compiler narrows dtypes when building the VMFB. Pass `--skip-torq` to stop at the ONNX.
 
 Model-specific flags:
 
@@ -79,13 +79,12 @@ models/liquid-2p5-350m/
     │   ├── config.json
     │   ├── tokenizer.json
     │   └── compiled/                 (only without --skip-torq; one .vmfb + .mlir per component)
-    ├── quantized/static/             (only with --dynamic-quantize; int8 copy of every component)
-    └── bf16/static/                  (only with --convert-dtypes)
+    └── quantized/static/             (only with --dynamic-quantize; int8 copy of every component)
 ```
 
 See [output variants and runtime assets](../README.md#output-variants-and-runtime-assets) and [validation](../README.md#validation) for deployment file requirements and dtype restrictions.
 
-## 2. Compile: bf16 ONNX → Torq vmfb
+## 2. Compile: static ONNX → Torq vmfb
 
 The export command already compiles the selected variant. See [compiler setup and standalone compilation](../README.md#compiler-setup-and-flags).
 

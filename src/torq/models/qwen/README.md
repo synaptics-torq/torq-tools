@@ -24,8 +24,8 @@ The command does these steps:
 2. It makes a static single-token decoder with a 256-slot KV cache.
 3. It moves the token embeddings to the host (`token_embeddings.npy`), trims the output vocabulary to Latin text, punctuation and digits (`token_id_lut.npy`) and writes the LM head as a separate model.
 4. It uses read-only KV caches and outputs only the new token's cache rows (see [Read-only KV cache](../README.md#read-only-kv-cache)).
-5. It quantizes all MatMul weights of the transformer and the LM head to INT4 `DequantizeLinear` (block size 32, bf16 scales). The INT4 weights come from GPTQ, downloaded from the `gptq/` folder of the Torq model repository.
-6. It converts the model to bf16 and int32 and compiles `transformer.vmfb` and `lm_head.vmfb.trim` with the flags in [`compile_flags.json`](compile_flags.json).
+5. It quantizes all MatMul weights of the transformer and the LM head to INT4 `DequantizeLinear` (block size 32, fp32 ONNX scales). The INT4 weights come from GPTQ, downloaded from the `gptq/` folder of the Torq model repository.
+6. The compiler narrows dtypes and produces `transformer.vmfb` and `lm_head.vmfb.trim` with the flags in [`compile_flags.json`](compile_flags.json).
 
 The Torq model repositories are private. See [authentication and compiler setup](../README.md#setup-and-pipeline); Qwen requires torq-compiler 2.3.0 or newer, including its GPTQ weight loader.
 
@@ -66,7 +66,7 @@ Use the `-s` value with the same architecture as `<hf-repo>`. Without `--gptq-ch
 ## Output layout
 
 ```text
-models/<hf-repo>/export/torq/converted/static/
+models/<hf-repo>/export/torq/quantized/static/
     transformer.vmfb
     lm_head.vmfb.trim
     token_embeddings.npy

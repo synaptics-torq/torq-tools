@@ -241,24 +241,13 @@ class ReplacePadWithConcat(OnnxGraphEdit):
         return np.asarray(values)
 
     @staticmethod
-    def _normalize_dtype(dtype, node_name: str) -> tuple[np.dtype, int | None]:
+    def _normalize_dtype(dtype, node_name: str) -> np.dtype:
         if dtype is None:
             raise ValueError(f"Pad node '{node_name}' is missing dtype information")
-        if isinstance(dtype, int):
-            if dtype == onnx.TensorProto.BFLOAT16:
-                return np.dtype(np.float32), onnx.TensorProto.BFLOAT16
-            try:
-                return np.dtype(onnx.helper.tensor_dtype_to_np_dtype(dtype)), None
-            except Exception as e:
-                raise ValueError(
-                    f"Pad node '{node_name}' has unsupported dtype {dtype}"
-                ) from e
         try:
-            return np.dtype(dtype), None
+            return np.dtype(onnx.helper.tensor_dtype_to_np_dtype(dtype) if isinstance(dtype, int) else dtype)
         except Exception as e:
-            raise ValueError(
-                f"Pad node '{node_name}' has unsupported dtype {dtype}"
-            ) from e
+            raise ValueError(f"Pad node '{node_name}' has unsupported dtype {dtype}") from e
 
     def _get_pad_value(self, node: gs.Node) -> object:
         if len(node.inputs) >= 3 and node.inputs[2] is not None:
@@ -339,7 +328,6 @@ class ReplacePadWithConcat(OnnxGraphEdit):
         pad_len: int,
         pad_value: object,
         np_dtype: np.dtype,
-        export_dtype: int | None
     ) -> gs.Constant:
         pad_shape = list(base_shape)
         pad_shape[axis] = pad_len
@@ -347,7 +335,7 @@ class ReplacePadWithConcat(OnnxGraphEdit):
             values = np.zeros(pad_shape, dtype=np_dtype)
         else:
             values = np.full(pad_shape, pad_value, dtype=np_dtype)
-        return gs.Constant(name=name, values=values, export_dtype=export_dtype)
+        return gs.Constant(name=name, values=values)
 
     def transform(self, node: gs.Node):
         self._check_node_op(node, "Pad")
@@ -390,9 +378,9 @@ class ReplacePadWithConcat(OnnxGraphEdit):
 
         in_dtype = getattr(data, "dtype", None)
         out_dtype = getattr(out, "dtype", None)
-        in_np_dtype, in_export_dtype = self._normalize_dtype(in_dtype, node.name)
-        out_np_dtype, out_export_dtype = self._normalize_dtype(out_dtype, node.name)
-        if in_np_dtype != out_np_dtype or in_export_dtype != out_export_dtype:
+        in_np_dtype = self._normalize_dtype(in_dtype, node.name)
+        out_np_dtype = self._normalize_dtype(out_dtype, node.name)
+        if in_np_dtype != out_np_dtype:
             raise ValueError(
                 f"Pad node '{node.name}' dtype mismatch input {in_dtype} vs output {out_dtype}"
             )
@@ -430,7 +418,6 @@ class ReplacePadWithConcat(OnnxGraphEdit):
                         pad_len=before,
                         pad_value=pad_value,
                         np_dtype=in_np_dtype,
-                        export_dtype=in_export_dtype,
                     )
                 )
             concat_inputs.append(cur)
@@ -443,7 +430,6 @@ class ReplacePadWithConcat(OnnxGraphEdit):
                         pad_len=after,
                         pad_value=pad_value,
                         np_dtype=in_np_dtype,
-                        export_dtype=in_export_dtype,
                     )
                 )
 

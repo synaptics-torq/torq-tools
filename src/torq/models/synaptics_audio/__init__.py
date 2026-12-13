@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright © 2025 Synaptics Incorporated.
 
-"""Synaptics audio model preparation: FP32 ONNX -> simplified FP32 -> BF16 ONNX.
+"""Synaptics audio model preparation: FP32 ONNX -> simplified FP32 ONNX.
 
 Public surface is intentionally tiny:
 

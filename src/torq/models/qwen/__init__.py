@@ -50,7 +50,6 @@ def add_qwen_export_args(parser: argparse.ArgumentParser) -> None:
     add_onnx_args(
         parser,
         dynamic_quantize=False,
-        convert_dtypes=True,
         allow_no_opt=False,
         allow_no_cleanup=False,
         dynamic_models=True,

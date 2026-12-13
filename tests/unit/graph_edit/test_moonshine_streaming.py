@@ -12,10 +12,8 @@ sentinels with the finite block bias so the converter accepts them.
 
 import numpy as np
 import onnx
-import pytest
 from onnx import TensorProto, helper
 
-from torq.lab.model_tools.dtype_conversion.onnx import convert_model
 from torq.models.moonshine_streaming._graph import (
     MoonshineStreamingOnnxGraphEditor,
     _ATTN_BLOCK_BIAS,
@@ -50,15 +48,6 @@ def _initializers(model: onnx.ModelProto) -> dict[str, np.ndarray]:
     }
 
 
-def test_bf16_convert_rejects_unclamped_mask_constant(tmp_path):
-    # Guards the premise: without the clamp, the converter raises exactly the
-    # ValueError from issue #58.
-    src = tmp_path / "unclamped.onnx"
-    onnx.save(_make_encoder_like_model(), src)
-    with pytest.raises(ValueError, match="Cannot convert constant 'mask' to bf16"):
-        convert_model(src, tmp_path / "out.onnx", "bf16")
-
-
 def test_clamp_attention_mask_constants_replaces_sentinels():
     editor = MoonshineStreamingOnnxGraphEditor.from_onnx(
         _make_encoder_like_model(), "encoder", TensorProto.FLOAT
@@ -70,19 +59,6 @@ def test_clamp_attention_mask_constants_replaces_sentinels():
     assert (mask == 0.0).sum() == 4
     assert (mask == _ATTN_BLOCK_BIAS).sum() == 2
     assert np.array_equal(weight, np.ones(3, dtype=np.float32))
-
-
-def test_clamped_model_converts_to_bf16(tmp_path):
-    editor = MoonshineStreamingOnnxGraphEditor.from_onnx(
-        _make_encoder_like_model(), "encoder", TensorProto.FLOAT
-    )
-    editor.clamp_attention_mask_constants()
-    src = tmp_path / "clamped.onnx"
-    onnx.save(editor.to_onnx(override_ir=10), src)
-
-    for values in _initializers(onnx.load(src)).values():
-        assert np.all(np.abs(values) <= 1e9)
-    convert_model(src, tmp_path / "clamped_bf16.onnx", "bf16")
 
 
 def test_clamp_is_idempotent():

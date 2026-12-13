@@ -12,22 +12,19 @@ Flow:
 3. Run the audio simplification pipeline on the FP32 graph.
 4. Verify the simplified FP32 model is numerically equivalent to the source on
    a single batch of random inputs.
-5. Convert the simplified FP32 graph to BF16 and write ``dst``. If ``dst`` is a
+5. Write the simplified FP32 graph to ``dst``. If ``dst`` is a
    directory, the output file keeps the source ONNX stem and appends
-   ``_torq_bf16.onnx``.
+   ``_torq.onnx``.
 """
 
 from __future__ import annotations
 
 import logging
-import tempfile
 from pathlib import Path
 from typing import Mapping, Sequence
 
 import onnx
 import onnx_graphsurgeon as gs
-
-from torq.lab.model_tools.dtype_conversion.onnx import convert_model
 
 from ...graph_edit import OnnxGraphEditor
 from ...graph_edit.edits import CommonGraphEditsMixin
@@ -39,7 +36,7 @@ from .recipes import Recipe
 
 logger = logging.getLogger("synaptics-audio.prepare")
 
-TORQ_BF16_SUFFIX = "_torq_bf16"
+TORQ_SUFFIX = "_torq"
 
 
 class _SynapticsAudioGraphEditor(OnnxGraphEditor, CommonGraphEditsMixin):
@@ -99,10 +96,10 @@ def _resolve_input_shapes(
 
 
 def _resolve_output_path(src_path: Path, dst: Path) -> Path:
-    """Return explicit ``dst`` or ``dst/<source_stem>_torq_bf16.onnx``."""
+    """Return explicit ``dst`` or ``dst/<source_stem>_torq.onnx``."""
     dst = Path(dst)
     if _is_output_directory(dst):
-        return dst / f"{src_path.stem}{TORQ_BF16_SUFFIX}.onnx"
+        return dst / f"{src_path.stem}{TORQ_SUFFIX}.onnx"
     return dst
 
 
@@ -140,16 +137,8 @@ def _prepare_one(recipe: Recipe, src_path: Path, dst: Path) -> Path:
     logger.info("verifying FP32 equivalence on %d input(s)", len(input_shapes))
     verify_equivalence(fp32, simplified, input_shapes)
 
-    with tempfile.TemporaryDirectory(prefix="synaptics_audio_") as tmp:
-        tmp_fp32 = Path(tmp) / f"{src_path.stem}_simplified_fp32.onnx"
-        onnx.save(simplified, str(tmp_fp32))
-        logger.info("converting to BF16 -> %s", dst)
-        convert_model(
-            str(tmp_fp32),
-            str(dst),
-            convert_dtype="bf16",
-            convert_io=True,
-        )
+    logger.info("saving simplified FP32 model -> %s", dst)
+    onnx.save(simplified, str(dst))
 
     return dst
 
@@ -160,7 +149,7 @@ def prepare(
     *,
     src: Path | str | None = None,
 ) -> Path | list[Path]:
-    """Run the FP32 -> simplified FP32 -> BF16 flow for ``recipe``.
+    """Run the FP32 preparation flow for ``recipe``.
 
     If ``src`` is ``None``, every source ONNX declared by the recipe is
     auto-fetched from the HuggingFace Hub. Recipes with multiple sources must

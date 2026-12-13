@@ -9,40 +9,7 @@ from typing import Literal
 import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
-import ml_dtypes
 from torq.utils.logging import configure_logging
-
-
-def _patch_gs_bf16_converter():
-    """onnx_graphsurgeon's bf16 / fp8 exporter relies on
-    `onnx.helper.float32_to_bfloat16` which was removed in onnx>=1.20.
-    When the helper is missing, `_NUMPY_ARRAY_CONVERTERS` is empty and
-    saving a fp32 Constant with `export_dtype=BFLOAT16` asserts out.
-    Install a small ml_dtypes-backed converter at import time so the
-    torq convert_dtype pipeline keeps working.
-    """
-    try:
-        from onnx_graphsurgeon.exporters import onnx_exporter as _gs_export
-    except Exception:
-        return
-    if getattr(onnx, "TensorProto", None) is None:
-        return
-    if _gs_export._NUMPY_ARRAY_CONVERTERS:
-        return
-
-    def _f32_to_bf16_uint16(arr: np.ndarray) -> np.ndarray:
-        arr = np.asarray(arr, dtype=np.float32)
-        bf = arr.astype(ml_dtypes.bfloat16)
-        return bf.view(np.uint16)
-
-    _gs_export._NUMPY_ARRAY_CONVERTERS = {
-        onnx.TensorProto.BFLOAT16: _gs_export.NumpyArrayConverter(
-            np.uint16, _f32_to_bf16_uint16
-        ),
-    }
-
-
-_patch_gs_bf16_converter()
 
 from . import add_liquid_export_args
 from ._graph import LiquidOnnxGraphEditor
@@ -85,7 +52,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
         2. Makes KV cache static (fixed `max_gen_tokens` sequence length).
         3. Folds `num_logits_to_keep` to the constant 1.
         4. Optionally extracts the (large) token-embedding LUT.
-        5. Optionally converts the static fp32 ONNX to bf16 and compiles to IREE.
+        5. Optionally compiles the static ONNX to a BF16 VMFB.
     """
 
     def __init__(
@@ -101,7 +68,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
         dynamic_quantize: bool = False,
-        convert_dtypes: bool = False,
         split_weights: bool = False,
         **edit_args
     ):
@@ -112,7 +78,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
         self._model_size = model_size
         self._hf_repo = HF_REPO_BASE[model_size]
         self._hf_repo_onnx = HF_REPO_ONNX[model_size]
-        self._simulate_bf16 = edit_args.get("simulate_bf16", False)
         # Chip-specific graph rewrites. The SL2610's depthwise-conv path
         # crashes torq-compile (Kernel.cpp DType::none assertion) on LFM2.5's
         # short conv, so by default we replace each depthwise Conv1D with a
@@ -124,7 +89,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
         # exported, the batch-prefill model into bodies (lm_head dropped,
         # last_hidden_states output) + emits a single standalone
         # lm_head.onnx (last_hidden_states->logits) shared by both; it runs
-        # at ONNX-export time, so --convert-dtypes / --dynamic-quantize each
+        # at ONNX-export time, so --dynamic-quantize can
         # apply to every component independently.
         self._split_lm_head = edit_args.get("split_lm_head", False)
         if self._split_lm_head and not static_models:
@@ -180,7 +145,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
             Path(models_dir) / f"liquid-2p5-{model_size}",
             show_model_info=show_model_info,
             dynamic_quantize=dynamic_quantize,
-            convert_dtypes=convert_dtypes,
             split_weights=split_weights,
             # LFM2's custom ops break the ORT bert optimizer; skip it.
             opt_configs={},
@@ -201,13 +165,11 @@ class LiquidModelExporter(OnnxModelExporterBase):
         root = self._models_dir / "export" / model_topology
         export_dir = root / self._model_dtype / suffix
         quantize_dir = root / "quantized" / suffix
-        convert_dir = root / "bf16" / suffix
         # Compiled artifacts live in the variant that is actually compiled
         # (see the base class contract for _setup_dirs).
-        variant_dir = convert_dir if self._convert_dtypes else (
-            quantize_dir if self._dynamic_quantize else export_dir)
+        variant_dir = quantize_dir if self._dynamic_quantize else export_dir
         torq_dir = variant_dir / "compiled"
-        return onnx_dir, export_dir, quantize_dir, convert_dir, torq_dir
+        return onnx_dir, export_dir, quantize_dir, torq_dir
 
     def _download_from_hf(self, target_dir: Path):
         from huggingface_hub import hf_hub_download
@@ -1207,69 +1169,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
             self._onnx_dir,
             include_npy_data=False,
         )
-        if self._simulate_bf16:
-            self._logger.info("(model) Creating bf16-simulated copy...")
-            sim_dir = Path(model_path).parent.parent / "bf16_sim" / "static"
-            sim_dir.mkdir(parents=True, exist_ok=True)
-            sim_path = sim_dir / Path(model_path).name
-            import shutil
-            shutil.copy2(model_path, sim_path)
-            emb_src = Path(model_path).parent / "token_embeddings.npy"
-            if emb_src.exists():
-                shutil.copy2(emb_src, sim_dir / "token_embeddings.npy")
-            self._simulate_bf16_precision(sim_path)
-
-    def _simulate_bf16_precision(self, model_path: str | os.PathLike):
-        """Round-trip fp32 weights and activations through bf16 in fp32 ops."""
-        model = onnx.load(model_path)
-        graph = gs.import_onnx(model)
-
-        n_weights = 0
-        for tensor in graph.tensors().values():
-            if isinstance(tensor, gs.Constant) and tensor.values is not None:
-                if tensor.values.dtype == np.float32:
-                    tensor.values = tensor.values.astype(ml_dtypes.bfloat16).astype(np.float32)
-                    n_weights += 1
-
-        targets: list[tuple[gs.Node, gs.Variable]] = []
-        for node in graph.nodes:
-            if node.op == "Cast":
-                continue
-            for out_var in node.outputs:
-                if out_var.name and out_var.dtype in (np.float32, np.float64):
-                    targets.append((node, out_var))
-
-        n_casts = 0
-        for orig_node, out_var in targets:
-            bf16_var = gs.Variable(f"{out_var.name}__bf16")
-            fp32_var = gs.Variable(f"{out_var.name}__fp32", dtype=np.float32)
-            cast_to_bf16 = gs.Node(
-                op="Cast", name=f"{out_var.name}__cast_bf16",
-                inputs=[out_var], outputs=[bf16_var],
-                attrs={"to": onnx.TensorProto.BFLOAT16},
-            )
-            cast_to_fp32 = gs.Node(
-                op="Cast", name=f"{out_var.name}__cast_fp32",
-                inputs=[bf16_var], outputs=[fp32_var],
-                attrs={"to": onnx.TensorProto.FLOAT},
-            )
-            graph.nodes.append(cast_to_bf16)
-            graph.nodes.append(cast_to_fp32)
-            for consumer in list(out_var.outputs):
-                if consumer is cast_to_bf16:
-                    continue
-                for idx, inp in enumerate(consumer.inputs):
-                    if inp is out_var:
-                        consumer.inputs[idx] = fp32_var
-            n_casts += 1
-
-        graph.cleanup().toposort()
-        model = gs.export_onnx(graph)
-        onnx.save(model, model_path)
-        self._logger.info(
-            "Saved bf16-simulated model to '%s' (%d weights, %d activation cast-pairs)",
-            model_path, n_weights, n_casts,
-        )
 
     def validate_onnx(self, n_iters: int = 3):
         """Light-weight validation: compare static fp32 ONNX vs source ONNX.
@@ -1380,39 +1279,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
         super().dynamic_quantize_models(
             quantize_dir=quantize_dir, skip=skip, analyze_nodes=analyze_nodes, **quantize_kwargs
         )
-
-    def convert_models(
-        self,
-        convert_dir: str | os.PathLike | None = None,
-        preserve_io: bool = False,
-    ):
-        """Convert exported fp32 ONNX to bf16.
-
-        Skips the int64 → int32 post-step used by other exporters: LFM2.5
-        has Shape / Unsqueeze / Split chains that the int32 converter
-        misclassifies, leaving the resulting model fundamentally broken.
-        The bf16 model alone is what IREE consumes for bf16 compilation.
-        """
-        import shutil
-        from torq.lab.model_tools.dtype_conversion.onnx import convert_model as _convert_dtype
-
-        if not self._convert_dtypes:
-            self._logger.warning("Skipping conversion as convert_dtypes==False")
-            return
-        self._convert_dir = Path(convert_dir or self._convert_dir)
-        if self._convert_dir.exists():
-            shutil.rmtree(self._convert_dir, ignore_errors=True)
-        self._convert_dir.mkdir(parents=True, exist_ok=True)
-        self._write_compile_flags_snapshot(self._convert_dir)
-
-        for comp, model_path in list(self._export_paths.items()):
-            self._logger.info("(ONNX-convert) Converting '%s' to bf16...", model_path)
-            converted_model_path = self._convert_dir / model_path.name
-            _convert_dtype(model_path, converted_model_path, "bf16", convert_io=not preserve_io)
-            self._logger.info("(ONNX-convert) Wrote '%s'", converted_model_path)
-            self._export_paths[comp] = converted_model_path
-
-        self._copy_runtime_assets(self._convert_dir, self._export_dir)
 
     def make_lm_head_split(
         self, model_path: str | os.PathLike, write_lm_head: bool = True
@@ -1553,9 +1419,7 @@ def export_liquid_from_args(args: argparse.Namespace):
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
         dynamic_quantize=args.dynamic_quantize,
-        convert_dtypes=args.convert_dtypes,
         split_weights=args.split_weights,
-        simulate_bf16=args.simulate_bf16,
         keep_conv1d=args.keep_conv1d,
         split_lm_head=args.split_lm_head,
     )
@@ -1571,8 +1435,6 @@ def export_liquid_from_args(args: argparse.Namespace):
             uint8_weights=args.dynamic_quantize_uint8_weights,
             per_tensor=args.dynamic_quantize_per_tensor,
         )
-    if args.convert_dtypes:
-        exporter.convert_models(preserve_io=args.preserve_io_dtypes)
     if not args.skip_torq:
         exporter.export_torq(
             torq_compile_args=args.compile_flags or [],

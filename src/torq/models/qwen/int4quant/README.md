@@ -28,7 +28,7 @@ torq-export-model qwen -s qwen2.5-0.5b-instruct --gptq-checkpoint gptq-W4A16-G32
 The `export/onnx/` folders of the model contain:
 
 * `fp32/static/`: fp32 static `transformer` and `lm_head` ONNX, `token_embeddings.npy` and `token_id_lut.npy`, checked against the dynamic source model
-* `converted/static/`: the INT4 DQL bf16 models that are compiled
+* `quantized/static/`: the INT4 DQL models with fp32 scales
 
 ## 3. Accuracy check
 
