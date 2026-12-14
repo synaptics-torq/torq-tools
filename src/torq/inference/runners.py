@@ -11,15 +11,6 @@ import numpy as np
 import onnxruntime as ort
 import numpy.typing as npt
 
-try:
-    import ai_edge_litert.interpreter as lite_rt
-except ImportError:
-    try:
-        import tensorflow.lite as lite_rt
-    except ImportError:
-        lite_rt = None
-
-
 class InferenceRunner(ABC):
 
     def __init__(
@@ -77,35 +68,3 @@ class ORTInferenceRunner(InferenceRunner):
 
     def _infer(self, inputs: list[npt.NDArray] | dict[str, npt.NDArray]) -> list[npt.NDArray]:
         return [np.asarray(o) for o in self._sess.run(None, inputs)]
-
-
-class TFLiteInferenceRunner(InferenceRunner):
-
-    def __init__(
-        self,
-        model_path: str | os.PathLike,
-        *,
-        n_threads: int | None = None,
-    ):
-        if lite_rt is None:
-            raise RuntimeError(
-                "TFLite python API not available in environment"
-            )
-
-        super().__init__(model_path)
-
-        self._interpreter = lite_rt.Interpreter(
-            self._model_path,
-            num_threads=n_threads
-        )
-        self._interpreter.allocate_tensors()
-        self._output_details = self._interpreter.get_output_details()
-        self._n_outputs = len(self._output_details)
-
-    def _infer(self, inputs: list[npt.NDArray] | dict[str, npt.NDArray]) -> list[npt.NDArray]:
-        if isinstance(inputs, dict):
-            inputs = inputs.values()
-        for i, inp in enumerate(inputs):
-            self._interpreter.set_tensor(i, inp)
-        self._interpreter.invoke()
-        return [self._interpreter.get_tensor(self._output_details[i]["index"]) for i in range(self._n_outputs)]

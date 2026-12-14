@@ -17,7 +17,6 @@ classifiers = [
 license = { "file" = "LICENSE" }
 readme = "README.md"
 dependencies = [
-    "ai_edge_litert==2.1.5",
     "datasets==4.8.5",
     "huggingface_hub==0.36.2",
     "ml_dtypes==0.5.4",

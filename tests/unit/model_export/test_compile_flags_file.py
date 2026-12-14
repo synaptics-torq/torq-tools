@@ -345,6 +345,25 @@ def test_compile_driver_loads_flags_from_model_dir(tmp_path, monkeypatch):
     assert compile_calls[1] == ["--a", "--a", "--user"]
 
 
+def test_compile_rejects_tflite_before_creating_output_directory(tmp_path, monkeypatch, capsys):
+    import sys
+
+    import torq.utils.compile as tc
+
+    model = tmp_path / "model.tflite"
+    model.touch()
+    output = tmp_path / "compiled"
+    with pytest.raises(ValueError, match=r"Unsupported model type '\.tflite'"):
+        tc.export_torq(model, output)
+
+    monkeypatch.setattr(sys, "argv", ["compile.py", str(model), "-o", str(output / "model.vmfb")])
+    with pytest.raises(SystemExit) as error:
+        tc.main()
+    assert error.value.code == 2
+    assert "Unsupported model type '.tflite'" in capsys.readouterr().err
+    assert not output.exists()
+
+
 def test_explicit_compiler_pin_compiles_with_the_binary(monkeypatch, tmp_path):
     """--compiler-path / TORQ_COMPILER_PATH pin the compiler that actually
     compiles: the Python API (which always uses its own bundled compiler) is

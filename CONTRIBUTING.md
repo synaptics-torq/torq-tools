@@ -34,7 +34,7 @@ source .venv-moonshine-streaming/bin/activate
 
 The script installs torq-tools in editable mode with `--no-deps` (skipping the base `optimum`/`transformers` 4.x pins) plus the complete pinned requirements.
 
-Generated model artifacts should stay in ignored locations such as `models/`, `.torq/`, or pytest `tmp_path`. Large generated files like `.onnx`, `.tflite`, `.vmfb`, and `.mlir` are usually better to reproduce from commands than to commit.
+Generated model artifacts should stay in ignored locations such as `models/`, `.torq/`, or pytest `tmp_path`. Large generated files like `.onnx`, `.vmfb`, and `.mlir` are usually better to reproduce from commands than to commit.
 
 ## Adding Graph Edits
 

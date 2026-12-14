@@ -11,17 +11,6 @@ def _touch(path):
     return path
 
 
-def test_find_models_rejects_missing_and_mixed_formats(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        moonshine.find_models(tmp_path)
-
-    _touch(tmp_path / "encoder.onnx")
-    _touch(tmp_path / "decoder.tflite")
-
-    with pytest.raises(ValueError, match="multiple formats"):
-        moonshine.find_models(tmp_path)
-
-
 def test_load_moonshine_dispatches_dynamic_onnx(tmp_path, monkeypatch):
     encoder = _touch(tmp_path / "encoder.onnx")
     decoder = _touch(tmp_path / "decoder_merged.onnx")
@@ -41,11 +30,10 @@ def test_load_moonshine_dispatches_dynamic_onnx(tmp_path, monkeypatch):
     assert called["kwargs"] == {"n_threads": 2}
 
 
-@pytest.mark.parametrize("extension", ["onnx", "tflite"])
-def test_load_moonshine_dispatches_static_models(tmp_path, monkeypatch, extension):
-    encoder = _touch(tmp_path / f"encoder.{extension}")
-    gen_encoder_cache = _touch(tmp_path / f"gen_encoder_cache.{extension}")
-    decoder = _touch(tmp_path / f"decoder.{extension}")
+def test_load_moonshine_dispatches_static_onnx(tmp_path, monkeypatch):
+    encoder = _touch(tmp_path / "encoder.onnx")
+    gen_encoder_cache = _touch(tmp_path / "gen_encoder_cache.onnx")
+    decoder = _touch(tmp_path / "decoder.onnx")
     called = {}
 
     def fake_loader(*args, **kwargs):
@@ -53,7 +41,7 @@ def test_load_moonshine_dispatches_static_models(tmp_path, monkeypatch, extensio
         called["kwargs"] = kwargs
         return "static"
 
-    monkeypatch.setattr(moonshine.MoonshineStatic, f"from_{extension}", staticmethod(fake_loader))
+    monkeypatch.setattr(moonshine.MoonshineStatic, "from_onnx", staticmethod(fake_loader))
 
     result = moonshine.load_moonshine(tmp_path, "base", None, n_threads=3)
 
@@ -62,12 +50,13 @@ def test_load_moonshine_dispatches_static_models(tmp_path, monkeypatch, extensio
     assert called["kwargs"] == {"n_threads": 3}
 
 
-def test_find_models_ignores_compiled_vmfb_files(tmp_path):
-    _touch(tmp_path / "encoder.vmfb")
-    _touch(tmp_path / "decoder.vmfb")
+@pytest.mark.parametrize("extension", ["tflite", "vmfb"])
+def test_find_models_only_selects_onnx(tmp_path, extension):
+    _touch(tmp_path / f"encoder.{extension}")
+    _touch(tmp_path / f"decoder.{extension}")
 
-    with pytest.raises(FileNotFoundError, match="No ONNX or TFLite"):
+    with pytest.raises(FileNotFoundError, match="No ONNX model files"):
         moonshine.find_models(tmp_path)
 
     encoder = _touch(tmp_path / "encoder.onnx")
-    assert moonshine.find_models(tmp_path) == ([encoder], "onnx")
+    assert moonshine.find_models(tmp_path) == [encoder]

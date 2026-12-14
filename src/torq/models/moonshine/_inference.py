@@ -8,19 +8,7 @@ from typing import Literal
 import numpy as np
 import onnxruntime as ort
 
-try:
-    import ai_edge_litert.interpreter as lite_rt
-except ImportError:
-    try:
-        import tensorflow.lite as lite_rt
-    except ImportError:
-        lite_rt = None
-
-from ...inference.runners import (
-    InferenceRunner,
-    ORTInferenceRunner,
-    TFLiteInferenceRunner,
-)
+from ...inference.runners import InferenceRunner, ORTInferenceRunner
 from ...inference.transformers import (
     DynamicEncoderDecoderRunner,
     EncoderDecoderConfig,
@@ -138,46 +126,6 @@ class MoonshineStatic(StaticEncoderDecoderRunner):
             combined_kv_io=combined_kv_io,
         )
 
-    @classmethod
-    def from_tflite(
-        cls,
-        encoder_model: str | os.PathLike,
-        gen_encoder_cache_model: str | os.PathLike | None,
-        decoder_model: str | os.PathLike,
-        model_size: Literal["base", "tiny"],
-        n_threads: int | None = None,
-        preprocessor_model: str | os.PathLike | None = None,
-        combined_kv_io: bool = True,
-    ) -> "MoonshineStatic":
-        if lite_rt is None:
-            raise RuntimeError(
-                "TFLite python API not available in environment"
-            )
-
-        input_int = lite_rt.Interpreter(preprocessor_model or encoder_model)
-        input_int.allocate_tensors()
-        max_inp_len: int = next(
-            list(inp["shape"]) for inp in input_int.get_input_details() if inp["name"] == "input_values"
-        )[-1]
-        decoder_int = lite_rt.Interpreter(decoder_model)
-        decoder_int.allocate_tensors()
-        max_dec_len: int = next(
-            list(inp["shape"])
-            for inp in decoder_int.get_input_details()
-            if "decoder" in inp["name"]
-        )[2]  # assuming shape [B, H, L, D]
-
-        return cls(
-            TFLiteInferenceRunner(encoder_model, n_threads=n_threads),
-            TFLiteInferenceRunner(gen_encoder_cache_model, n_threads=n_threads) if gen_encoder_cache_model else None,
-            TFLiteInferenceRunner(decoder_model, n_threads=n_threads),
-            model_size,
-            max_inp_len,
-            max_dec_len,
-            TFLiteInferenceRunner(preprocessor_model) if preprocessor_model is not None else None,
-            combined_kv_io=combined_kv_io,
-        )
-
     def _find_token_embeddings(
         self,
         emb_pattern: str = "decoder*token_embeddings.npy",
@@ -188,25 +136,12 @@ class MoonshineStatic(StaticEncoderDecoderRunner):
         return np.load(path)
 
 
-def find_models(model_dir: str | os.PathLike) -> tuple[list[Path], str]:
-    p = Path(model_dir)
-    formats = {".onnx": "onnx", ".tflite": "tflite"}
-    found: dict[str, list[Path]] = {k: [] for k in formats}
-
-    for f in p.iterdir():
-        if f.is_file():
-            ext = f.suffix.lower()
-            if ext in found:
-                found[ext].append(f)
-
-    present = [ext for ext, lst in found.items() if lst]
-    if len(present) == 0:
-        raise FileNotFoundError(f"No ONNX or TFLite model files found in {p}")
-    if len(present) > 1:
-        raise ValueError(f"Model directory contains multiple formats: {', '.join(present)}")
-
-    ext = present[0]
-    return found[ext], formats[ext]
+def find_models(model_dir: str | os.PathLike) -> list[Path]:
+    path = Path(model_dir)
+    models = [file for file in path.iterdir() if file.is_file() and file.suffix.lower() == ".onnx"]
+    if not models:
+        raise FileNotFoundError(f"No ONNX model files found in {path}")
+    return models
 
 
 def load_moonshine(
@@ -215,7 +150,7 @@ def load_moonshine(
     max_inp_len: int | None,
     n_threads: int | None = None,
 ) -> MoonshineDynamic | MoonshineStatic:
-    models, kind = find_models(model_dir)
+    models = find_models(model_dir)
     encoder = None
     gen_encoder_cache = None
     decoder_merged = None
@@ -233,18 +168,14 @@ def load_moonshine(
     is_static = decoder_merged is None and decoder is not None
     if not encoder:
         raise FileNotFoundError(
-            f"Missing encoder model 'encoder.{kind}' @ '{model_dir}'"
+            f"Missing encoder model 'encoder.onnx' @ '{model_dir}'"
         )
     if not decoder_merged and not is_static:
         raise FileNotFoundError(
-            f"Missing model files @ '{model_dir}': need either 'decoder_merged.{kind}' or 'encoder.{kind}' + 'decoder.{kind}'"
+            f"Missing model files @ '{model_dir}': need either 'decoder_merged.onnx' or 'encoder.onnx' + 'decoder.onnx'"
         )
 
     if is_static:
-        if kind == "tflite":
-            return MoonshineStatic.from_tflite(
-                encoder, gen_encoder_cache, decoder, model_size, n_threads=n_threads
-            )
         return MoonshineStatic.from_onnx(
             encoder, gen_encoder_cache, decoder, model_size, n_threads=n_threads
         )

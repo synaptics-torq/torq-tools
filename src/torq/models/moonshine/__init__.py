@@ -100,7 +100,7 @@ def add_moonshine_infer_args(parser: argparse.ArgumentParser):
         type=str,
         required=True,
         metavar="DIR",
-        help="Path to the Moonshine ONNX or TFLite model directory",
+        help="Path to the Moonshine ONNX model directory",
     )
     parser.add_argument(
         "-s", "--model-size",
