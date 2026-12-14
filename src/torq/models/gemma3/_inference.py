@@ -356,15 +356,10 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
         repo_id: str | None = None,
         combined_kv_io: bool = True,
         lm_head_path: str | os.PathLike | None = None,
-        prefill_model_path: str | os.PathLike | None = None,
-        prefill_size: int | None = None,
         tools: list[dict] | None = None,
     ) -> "Gemma3Static":
         model = VMFBInferenceRunner(model_path, n_threads=n_threads)
         lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.vmfb*")
-        prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, "transformer_prefill.vmfb", model
-        )
         return cls(
             model,
             max_prompt_tokens=max_inp_len,
@@ -377,11 +372,6 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
                 VMFBInferenceRunner(lm_head_path, n_threads=n_threads)
                 if lm_head_path else None
             ),
-            prefill_model=(
-                VMFBInferenceRunner(prefill_model_path, n_threads=n_threads)
-                if prefill_model_path else None
-            ),
-            prefill_size=prefill_size,
         )
 
     @staticmethod

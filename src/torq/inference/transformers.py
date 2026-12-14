@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .runners import InferenceRunner, ORTInferenceRunner
+from .runners import InferenceRunner, ORTInferenceRunner, VMFBInferenceRunner
 
 
 @dataclass(frozen=True)
@@ -346,6 +346,10 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         self._token_embeddings = token_embeddings
         self._token_id_lut = token_id_lut
         self._lm_head = lm_head
+        if prefill_model is not None and (
+            isinstance(model, VMFBInferenceRunner) or isinstance(prefill_model, VMFBInferenceRunner)
+        ):
+            raise ValueError("Fixed-size VMFB prefill companions are no longer supported")
         if (prefill_model is None) != (prefill_size is None):
             raise ValueError("prefill_model and prefill_size must be provided together")
         if prefill_size is not None and prefill_size < 1:

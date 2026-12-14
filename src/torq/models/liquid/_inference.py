@@ -421,14 +421,9 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         combined_kv_io: bool = True,
         config_path: str | os.PathLike | None = None,
         tokenizer_path: str | os.PathLike | None = None,
-        prefill_model_path: str | os.PathLike | None = None,
-        prefill_size: int | None = None,
         lm_head_path: str | os.PathLike | None = None,
     ) -> "LiquidStatic":
         model = VMFBInferenceRunner(model_path, n_threads=n_threads)
-        prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, f"{Path(model_path).stem}_prefill.vmfb", model
-        )
         lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.vmfb*")
         return cls(
             model,
@@ -439,11 +434,6 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
             combined_kv_io=combined_kv_io,
             config_path=config_path,
             tokenizer_path=tokenizer_path,
-            prefill_model=(
-                VMFBInferenceRunner(prefill_model_path, n_threads=n_threads)
-                if prefill_model_path else None
-            ),
-            prefill_size=prefill_size,
             lm_head=(
                 VMFBInferenceRunner(lm_head_path, n_threads=n_threads)
                 if lm_head_path else None

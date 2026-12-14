@@ -145,6 +145,10 @@ The compiled models run in bf16: each model's validated compile flags (`compile_
 
 
 #### Run inference
+
+> [!IMPORTANT]
+> Torq v3.0.0 removes support for separate fixed-size `transformer_prefill.vmfb` models. The regular `transformer.vmfb` now supports dynamic batch sizes. In torq-examples, use `--no-batch-prefill` to force single-token prefill. The demo runtime and setup instructions are in [torq-examples](https://github.com/synaptics-torq/torq-examples).
+
 You can run inference directly using helper scripts that support multiple runtimes.
 ```
 python -m src.torq.models.<model>.infer ...

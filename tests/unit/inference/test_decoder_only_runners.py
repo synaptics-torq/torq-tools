@@ -463,9 +463,6 @@ def test_symbolic_vmfb_reflection_supplies_chunk_sizes(tmp_path):
         _invoker=invoker,
     )
     assert batch_prefill_sizes(runner) == (1, 3, 8)
-    assert Gemma3Static._find_prefill_model(
-        model, "transformer_prefill.vmfb", runner
-    ) is None
     fake_model = _FakeRunner()
     fake_model.model_path = model
     fake_model._invoker = invoker
@@ -487,11 +484,36 @@ def test_symbolic_onnx_uses_validation_sizes_without_config(tmp_path):
     assert batch_prefill_sizes(ORTInferenceRunner(path)) == (1, 3, 8)
 
 
-def test_legacy_config_sizes_do_not_hide_static_companion(tmp_path):
-    model, companion = tmp_path / "transformer.vmfb", tmp_path / "transformer_prefill.vmfb"
-    companion.touch()
-    assert Gemma3Static._find_prefill_model(model, companion.name) == companion
+def test_vmfb_ignores_legacy_config_sizes(tmp_path):
+    model = tmp_path / "transformer.vmfb"
     (tmp_path / "config.json").write_text(json.dumps({"batch_prefill_sizes": [1, 8]}))
     runner = SimpleNamespace(model_path=model)
     assert batch_prefill_sizes(runner) == ()
-    assert Gemma3Static._find_prefill_model(model, companion.name, runner) == companion
+
+
+@pytest.mark.parametrize("runner_class", [Gemma3Static, LiquidStatic])
+def test_vmfb_loader_ignores_fixed_size_companion(tmp_path, monkeypatch, runner_class):
+    model_path = tmp_path / "transformer.vmfb"
+    model_path.with_name("transformer_prefill.vmfb").touch()
+    loaded = []
+
+    def load(path, **kwargs):
+        loaded.append(path)
+        return _FakeRunner()
+
+    monkeypatch.setattr(f"{runner_class.__module__}.VMFBInferenceRunner", load)
+
+    class Runner(runner_class):
+        def __init__(self, model, **kwargs):
+            assert "prefill_model" not in kwargs
+
+    Runner.from_vmfb(model_path, max_gen_tokens=64)
+    assert loaded == [model_path]
+
+
+def test_static_runner_rejects_vmfb_prefill_companion():
+    from torq.inference.runners import VMFBInferenceRunner
+
+    companion = VMFBInferenceRunner.__new__(VMFBInferenceRunner)
+    with pytest.raises(ValueError, match="Fixed-size VMFB prefill companions"):
+        _DemoStatic(_FakeRunner(), prefill_model=companion, prefill_size=64)
