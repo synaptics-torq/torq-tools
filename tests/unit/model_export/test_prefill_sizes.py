@@ -212,13 +212,15 @@ def test_parser_reads_typed_and_blocked_weight_strips(dtype, shape, m_outer):
     assert probe._parse_tile_and_fuse(dump, 12, 8, 16) == probe.ProbeResult(12, 8, True, m_outer, 4)
 
 
-@pytest.mark.parametrize('read_only', [False, True])
-def test_context_length_uses_cache_layout(read_only):
+@pytest.mark.parametrize('shape, output_shape', [
+    ([1, 2, 256, 64], [1, 2, 256, 64]),
+    ([1, 256, 2, 64], [1, 1, 2, 64]),
+    ([1, 2, 256, 64], [1, 2, 'sequence_length', 64]),
+])
+def test_context_length_uses_cache_layout(shape, output_shape):
     from onnx import helper as h, TensorProto as T
     from torq.model_export import prefill_sizes as probe
 
-    shape = [1, 256, 2, 64] if read_only else [1, 2, 256, 64]
-    output_shape = [1, 1, 2, 64] if read_only else shape
     model = h.make_model(h.make_graph([], 'decoder', [
         h.make_tensor_value_info('past_key_values.0.key_value', T.BFLOAT16, shape),
         h.make_tensor_value_info('attention_mask', T.BFLOAT16, [1, 1, 1, 256]),

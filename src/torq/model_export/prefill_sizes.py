@@ -637,7 +637,7 @@ class _ProbeCache:
 # -- recommendation ------------------------------------------------------------
 
 def _context_length_from_onnx(model) -> Optional[int]:
-    """Infer capacity from legacy full-cache or time-major read-only KV I/O."""
+    """Infer capacity from combined KV I/O in either layout."""
     outputs = {out.name: out for out in model.graph.output}
     contexts = []
     for inp in model.graph.input:

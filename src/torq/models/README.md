@@ -110,7 +110,7 @@ The compiler stores `torq.batch_sizes` in the decoder entry point's VMFB reflect
 
 ## Read-only KV cache
 
-Qwen, Gemma 3, LFM2.5 and SmolLM2 support read-only KV caches. Each combined cache is a time-major `[1, L, 2 * kv, D]` input (K heads, then V heads). The `present.*.key_value` output contains only the step's new rows, which the runtime writes at `position_ids` before the next step. Decode outputs one row; batched prefill outputs N. This cache layout is always enabled for these static exports.
+Qwen, Gemma 3, LFM2.5 and SmolLM2 support read-only KV caches. Fixed-size exports use time-major `[1, L, 2 * kv, D]` inputs. Symbolic batch-prefill exports use head-major `[1, 2 * kv, L, D]` inputs with contiguous K heads followed by V heads. The `present.*.key_value` output returns the new rows in the input layout. Runners infer the row axis from model metadata and write those rows at `position_ids`.
 
 ## Validation
 

@@ -980,14 +980,14 @@ class ReadOnlyKVCache(OnnxGraphEdit):
         s_new   = Qg @ k_new^T + causal_mask                        # [1, kv, g * T, T]
         p       = Softmax(Concat(s_past, s_new))
         O       = p[..., :L] @ V_past + p[..., L:] @ v_new          # -> [1, heads, T, D]
-        present = Transpose(Concat(k_new, v_new), [0, 2, 1, 3])     # [1, T, 2 * kv, D]
+        present = Concat(k_new, v_new, axis=1)                     # [1, 2 * kv, T, D]
 
     The softmax covers the same keys as before, so the output is unchanged. The
     past mask keeps cache rows before the chunk start, the causal mask the new rows
-    up to each query's own. The cache input becomes time-major ``[1, L, 2 * kv, D]``:
-    K and V of KV head ``i`` are strided slices of it, so no part of the cache is
-    transposed or copied, and the ``T`` new rows of a step are one contiguous block
-    that the runtime writes into the cache at the chunk start position.
+    up to each query's own. Symbolic exports use head-major ``[1, 2 * kv, L, D]``
+    caches, so each head is a contiguous matrix. The runtime writes the new
+    rows of each head at the chunk start position. Fixed-size exports retain
+    their time-major cache and transpose the present rows to match.
 
     Matches a Softmax between a scores MatMul ``Q @ [Mul(k_scale)] Transpose(K)``
     (with any mask Add and a 5-D row Reshape in between) and a context MatMul
@@ -1265,10 +1265,10 @@ class ReadOnlyKVCache(OnnxGraphEdit):
             ], None)
             return layer("Reshape", name, [sliced, reshape_shape(shape)], shape)
 
-        # Time-major cache: K and V of KV head i are strided [1, L, D] slices.
-        cache.shape = [1, max_len, 2 * kv, d]
-        k_heads = [head(cache, 2, k_offset + i, [1, max_len, d], f"k{i}") for i in range(kv)]
-        v_heads = [head(cache, 2, v_offset + i, [1, max_len, d], f"v{i}") for i in range(kv)]
+        cache.shape = [1, 2 * kv, max_len, d] if t is None else [1, max_len, 2 * kv, d]
+        head_axis = 1 if t is None else 2
+        k_heads = [head(cache, head_axis, k_offset + i, [1, max_len, d], f"k{i}") for i in range(kv)]
+        v_heads = [head(cache, head_axis, v_offset + i, [1, max_len, d], f"v{i}") for i in range(kv)]
         position = self._position(k_blend[0])
         ring = sliding and self.ring_buffer
         # The linear masks share the global length; rings have a separate slot axis.
@@ -1332,12 +1332,10 @@ class ReadOnlyKVCache(OnnxGraphEdit):
             attended.name, context_out.name = context_out.name, context_out.name + "_blended"
             self.graph.outputs = [attended if out is context_out else out for out in self.graph.outputs]
 
-        # Output only the new rows, time-major like the cache.
+        # Output only the new rows, in the cache's layout.
         new_rows = layer("Concat", "new_kv", [k_new, v_new], [1, 2 * kv, t, d], axis=1)
-        rows_out = self.graph.layer(
-            name=base + "present", op="Transpose", attrs={"perm": [0, 2, 1, 3]}, inputs=[new_rows],
-            outputs=[gs.Variable(present.name, dtype=present.dtype or dtype, shape=[1, t, 2 * kv, d])],
-        )[0]
+        rows_out = new_rows if t is None else layer("Transpose", "present", [new_rows], [1, t, 2 * kv, d], perm=[0, 2, 1, 3])
+        rows_out.name, rows_out.dtype = present.name, present.dtype or dtype
         present.name += "_blended"
         self.graph.outputs = [rows_out if out is present else out for out in self.graph.outputs]
         node.inputs.clear()

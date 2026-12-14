@@ -25,7 +25,7 @@ def step(runner, tokens, position, caches, read_only):
     for (name, past), new in zip(caches.items(), result[1:]):
         if read_only:
             past = past.copy()
-            past[:, position:position + len(tokens)] = new
+            past[:, :, position:position + len(tokens)] = new
             updated[name] = past
         else:
             updated[name] = new
@@ -37,22 +37,22 @@ def step(runner, tokens, position, caches, read_only):
 def test_symbolic_decoder_matches_static_chunks_and_sequential_decode(read_only, last_token):
     model = decoder(read_only=read_only, last_token=last_token)
     symbolic = session(model)
-    single = session(decoder(1, read_only=read_only))
+    single = session(decoder(1))
     # There is exactly one input symbol, and positions/cache capacities are static.
     assert {d.dim_param for inp in model.graph.input for d in inp.type.tensor_type.shape.dim if d.dim_param} == {"sequence_length"}
     rng = np.random.default_rng(1)
-    shape = (1, CAPACITY, 2 * KV_HEADS, DIM) if read_only else (1, 2 * KV_HEADS, CAPACITY, DIM)
+    shape = (1, 2 * KV_HEADS, CAPACITY, DIM)
     initial = {inp.name: rng.standard_normal(shape).astype(np.float32) for inp in symbolic.get_inputs()[2:]}
     for size in (1, 3, 8):
-        static = session(decoder(size, read_only=read_only, last_token=last_token))
+        static = session(decoder(size, last_token=last_token))
         for position in (0, 2, CAPACITY - size):
             tokens = list(range(size))
             actual, states = step(symbolic, tokens, position, initial, read_only)
-            expected, expected_states = step(static, tokens, position, initial, read_only)
+            expected, expected_states = step(static, tokens, position, initial, False)
             np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
             sequential_states, logits = initial, []
             for i, token in enumerate(tokens):
-                out, sequential_states = step(single, [token], position + i, sequential_states, read_only)
+                out, sequential_states = step(single, [token], position + i, sequential_states, False)
                 logits.append(out)
             expected = np.concatenate(logits, axis=1)
             np.testing.assert_allclose(actual, expected[:, -1:] if last_token else expected, rtol=1e-5, atol=1e-6)
@@ -65,7 +65,7 @@ def test_symbolic_decoder_matches_static_chunks_and_sequential_decode(read_only,
         tokens = list(range(size))
         actual, chunk_states = step(symbolic, tokens, position, chunk_states, read_only)
         for i, token in enumerate(tokens):
-            expected, single_states = step(single, [token], position + i, single_states, read_only)
+            expected, single_states = step(single, [token], position + i, single_states, False)
         np.testing.assert_allclose(actual[:, -1:], expected, rtol=1e-5, atol=1e-6)
         for name in chunk_states:
             np.testing.assert_allclose(chunk_states[name], single_states[name], rtol=1e-5, atol=1e-6)
@@ -161,7 +161,7 @@ def test_symbolic_sliding_read_only_cache_matches_sequential_decode(style, heads
     rng = np.random.default_rng(9)
     full = rng.normal(size=(1, 2 * kv_heads, capacity, 4)).astype(np.float32)
     length = window - 1 if ring else capacity
-    cache = full[:, :, :length].transpose(0, 2, 1, 3).copy()
+    cache = full[:, :, :length].copy()
     pos = 0
     for chunk in cycle(sizes):
         if pos + chunk > capacity:
@@ -176,7 +176,7 @@ def test_symbolic_sliding_read_only_cache_matches_sequential_decode(style, heads
         full = expected["present.0.key_value"]
         new = actual["present.0.key_value"]
         for row in range(chunk):
-            cache[:, (pos + row) % length] = new[:, row]
+            cache[:, :, (pos + row) % length] = new[:, :, row]
         pos += chunk
 
 
