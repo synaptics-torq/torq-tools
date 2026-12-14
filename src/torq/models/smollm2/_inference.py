@@ -20,7 +20,6 @@ except ImportError:
 from ...inference.runners import (
     InferenceRunner,
     ORTInferenceRunner,
-    VMFBInferenceRunner,
 )
 from ...inference.transformers import (
     DecoderOnlyConfig,
@@ -147,28 +146,6 @@ class SmolLM2Dynamic(SmolLM2Base, DynamicDecoderOnlyRunner):
             tokenizer_path=tokenizer_path,
         )
 
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        config_path: str | os.PathLike | None = None,
-        tokenizer_path: str | os.PathLike | None = None,
-    ) -> "SmolLM2Dynamic":
-        return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            config_path=config_path,
-            tokenizer_path=tokenizer_path,
-        )
-
 
 class SmolLM2Static(SmolLM2Base, StaticDecoderOnlyRunner):
     def __init__(
@@ -229,36 +206,6 @@ class SmolLM2Static(SmolLM2Base, StaticDecoderOnlyRunner):
             config_path=config_path,
             tokenizer_path=tokenizer_path,
             lm_head=ORTInferenceRunner(lm_head_path, n_threads=n_threads) if lm_head_path is not None else None,
-        )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_gen_tokens: int,
-        max_inp_len: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        combined_kv_io: bool = True,
-        config_path: str | os.PathLike | None = None,
-        tokenizer_path: str | os.PathLike | None = None,
-        lm_head_path: str | os.PathLike | None = None,
-    ) -> "SmolLM2Static":
-        if lm_head_path is None and Path(model_path).stem == "transformer":
-            candidate = Path(model_path).with_name("lm_head.vmfb")
-            if candidate.is_file():
-                lm_head_path = candidate
-        return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            combined_kv_io=combined_kv_io,
-            config_path=config_path,
-            tokenizer_path=tokenizer_path,
-            lm_head=VMFBInferenceRunner(lm_head_path, n_threads=n_threads) if lm_head_path is not None else None,
         )
 
     @staticmethod

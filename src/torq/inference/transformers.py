@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .runners import InferenceRunner, ORTInferenceRunner, VMFBInferenceRunner
+from .runners import InferenceRunner, ORTInferenceRunner
 
 
 @dataclass(frozen=True)
@@ -346,10 +346,6 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         self._token_embeddings = token_embeddings
         self._token_id_lut = token_id_lut
         self._lm_head = lm_head
-        if prefill_model is not None and (
-            isinstance(model, VMFBInferenceRunner) or isinstance(prefill_model, VMFBInferenceRunner)
-        ):
-            raise ValueError("Fixed-size VMFB prefill companions are no longer supported")
         if (prefill_model is None) != (prefill_size is None):
             raise ValueError("prefill_model and prefill_size must be provided together")
         if prefill_size is not None and prefill_size < 1:
@@ -373,12 +369,12 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
             top_p=top_p,
         )
 
-    def _kv_cache_zeros(self, name: str, dtype=np.float32) -> np.ndarray:
+    def _kv_cache_zeros(self, name: str) -> np.ndarray:
         """Zeros in the shape of the model's ``name`` cache input; time-major combined K/V if unknown."""
         shape = self._model.input_shapes.get(name)
         if shape is None:
             shape = [1, self._max_gen_tokens, 2 * self._n_kv_heads, self._head_dim]
-        return np.zeros(shape, dtype=dtype)
+        return np.zeros(shape, dtype=np.float32)
 
     def _init_cache(self) -> dict[str, np.ndarray]:
         if self._combined_kv_io:
@@ -801,30 +797,7 @@ class StaticEncoderDecoderRunner(EncoderDecoderRunner):
 
 
 def batch_prefill_sizes(model: InferenceRunner | None) -> tuple[int, ...]:
-    """Return compiled VMFB chunk sizes or validation sizes for symbolic ONNX."""
-    invoker = getattr(model, "_invoker", None)
-    vm_function = getattr(invoker, "vm_function", None)
-    reflection = getattr(vm_function, "reflection", None) or {}
-    if "torq.batch_sizes" in reflection:
-        sizes = reflection["torq.batch_sizes"]
-        if isinstance(sizes, str):
-            try:
-                sizes = [int(part) for part in sizes.split(",")]
-            except ValueError as error:
-                raise ValueError(
-                    "VMFB torq.batch_sizes must list the compiled sizes, including 1"
-                ) from error
-        if (
-            not isinstance(sizes, (list, tuple))
-            or any(type(size) is not int or size < 1 for size in sizes)
-            or len(set(sizes)) != len(sizes)
-            or 1 not in sizes
-        ):
-            raise ValueError(
-                "VMFB torq.batch_sizes must list the compiled sizes, including 1"
-            )
-        return tuple(sorted(sizes))
-
+    """Return the validation chunk sizes for symbolic ONNX."""
     if isinstance(model, ORTInferenceRunner) and any(
         len(shape) > 1 and not isinstance(shape[1], int)
         for name, shape in model.input_shapes.items()

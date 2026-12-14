@@ -2,12 +2,10 @@
 # SPDX-FileCopyrightText: Copyright © 2025 Synaptics Incorporated.
 
 import os
-import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import perf_counter_ns
-from typing import Literal
 
 import numpy as np
 import onnxruntime as ort
@@ -20,13 +18,6 @@ except ImportError:
         import tensorflow.lite as lite_rt
     except ImportError:
         lite_rt = None
-try:
-    import iree.runtime as iree_rt
-    IREE_RT_AVAILABLE = True
-except ModuleNotFoundError:
-    IREE_RT_AVAILABLE = False
-
-logger = logging.getLogger(__name__)
 
 
 class InferenceRunner(ABC):
@@ -70,6 +61,9 @@ class ORTInferenceRunner(InferenceRunner):
         n_threads: int | None = None
     ):
         super().__init__(model_path)
+
+        if self._model_path.name.lower().endswith((".vmfb", ".vmfb.trim")):
+            raise ValueError("Pass an ONNX model to torq-tools. Run compiled VMFBs with torq-examples.")
 
         self._opts = ort.SessionOptions()
         if isinstance(n_threads, int):
@@ -115,57 +109,3 @@ class TFLiteInferenceRunner(InferenceRunner):
             self._interpreter.set_tensor(i, inp)
         self._interpreter.invoke()
         return [self._interpreter.get_tensor(self._output_details[i]["index"]) for i in range(self._n_outputs)]
-
-
-class VMFBInferenceRunner(InferenceRunner):
-
-    def __init__(
-        self,
-        model_path: str | os.PathLike,
-        *,
-        n_threads: int | None = None,
-        function: str = "main",
-        device_uri: str = "local-task",
-        load_method: Literal["preload", "mmap"] = "mmap"
-    ):
-        if not IREE_RT_AVAILABLE:
-            raise RuntimeError(
-                "IREE Runtime python API not available in environment"
-            )
-
-        super().__init__(model_path)
-
-        if isinstance(n_threads, int):
-            iree_rt.flags.parse_flags(
-                f"--task_topology_group_count={n_threads}",
-                f"--task_topology_max_group_count={n_threads}"
-            )
-
-        if load_method == "mmap":
-            module = iree_rt.load_vm_flatbuffer_file(self._model_path, driver=device_uri)
-            vm_module = module.vm_module
-        else:
-            instance = iree_rt.VmInstance()
-            device = iree_rt.get_device(device_uri, cache=False)
-            hal_module = iree_rt.create_hal_module(instance, device)
-            with open(self._model_path, "rb") as f:
-                fb = f.read()
-            vm_module = iree_rt.VmModule.from_flatbuffer(instance, fb, warn_if_copy=False)
-            _ctx = iree_rt.SystemContext(vm_modules=[hal_module, vm_module])
-            module = _ctx.modules[vm_module.name]
-
-        if function not in vm_module.function_names:
-            raise ValueError(f"Function '{function}' not found in '{self._model_path}'")
-        self._invoker = module[function]
-
-    def _infer(self, inputs: list[np.ndarray] | dict[str, np.ndarray]) -> list[np.ndarray]:
-        if isinstance(inputs, dict):
-            inputs = list(inputs.values())
-        result: iree_rt.DeviceArray | tuple[iree_rt.DeviceArray] = self._invoker(*inputs)
-        if isinstance(result, tuple):
-            return [r.to_host() for r in result]
-        return [result.to_host()]
-
-
-if __name__ == "__main__":
-    pass

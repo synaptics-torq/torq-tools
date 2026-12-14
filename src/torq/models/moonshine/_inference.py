@@ -20,7 +20,6 @@ from ...inference.runners import (
     InferenceRunner,
     ORTInferenceRunner,
     TFLiteInferenceRunner,
-    VMFBInferenceRunner,
 )
 from ...inference.transformers import (
     DynamicEncoderDecoderRunner,
@@ -76,22 +75,6 @@ class MoonshineDynamic(DynamicEncoderDecoderRunner):
         return cls(
             ORTInferenceRunner(encoder_model, n_threads=n_threads),
             ORTInferenceRunner(decoder_model, n_threads=n_threads),
-            model_size,
-            max_inp_len,
-        )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        encoder_model: str | os.PathLike,
-        decoder_model: str | os.PathLike,
-        model_size: Literal["base", "tiny"],
-        max_inp_len: int | None = None,
-        n_threads: int | None = None,
-    ) -> "MoonshineDynamic":
-        return cls(
-            VMFBInferenceRunner(encoder_model, n_threads=n_threads),
-            VMFBInferenceRunner(decoder_model, n_threads=n_threads),
             model_size,
             max_inp_len,
         )
@@ -195,28 +178,6 @@ class MoonshineStatic(StaticEncoderDecoderRunner):
             combined_kv_io=combined_kv_io,
         )
 
-    @classmethod
-    def from_vmfb(
-        cls,
-        encoder_model: str | os.PathLike,
-        gen_encoder_cache_model: str | os.PathLike | None,
-        decoder_model: str | os.PathLike,
-        model_size: Literal["base", "tiny"],
-        max_inp_len: int,
-        max_dec_len: int,
-        n_threads: int | None = None,
-        combined_kv_io: bool = True,
-    ) -> "MoonshineStatic":
-        return cls(
-            VMFBInferenceRunner(encoder_model, n_threads=n_threads),
-            VMFBInferenceRunner(gen_encoder_cache_model, n_threads=n_threads) if gen_encoder_cache_model else None,
-            VMFBInferenceRunner(decoder_model, n_threads=n_threads),
-            model_size,
-            max_inp_len,
-            max_dec_len,
-            combined_kv_io=combined_kv_io,
-        )
-
     def _find_token_embeddings(
         self,
         emb_pattern: str = "decoder*token_embeddings.npy",
@@ -229,7 +190,7 @@ class MoonshineStatic(StaticEncoderDecoderRunner):
 
 def find_models(model_dir: str | os.PathLike) -> tuple[list[Path], str]:
     p = Path(model_dir)
-    formats = {".onnx": "onnx", ".vmfb": "vmfb", ".tflite": "tflite"}
+    formats = {".onnx": "onnx", ".tflite": "tflite"}
     found: dict[str, list[Path]] = {k: [] for k in formats}
 
     for f in p.iterdir():
@@ -240,7 +201,7 @@ def find_models(model_dir: str | os.PathLike) -> tuple[list[Path], str]:
 
     present = [ext for ext, lst in found.items() if lst]
     if len(present) == 0:
-        raise FileNotFoundError(f"No model files found in {p}")
+        raise FileNotFoundError(f"No ONNX or TFLite model files found in {p}")
     if len(present) > 1:
         raise ValueError(f"Model directory contains multiple formats: {', '.join(present)}")
 
@@ -252,7 +213,6 @@ def load_moonshine(
     model_dir: str | os.PathLike,
     model_size: str,
     max_inp_len: int | None,
-    max_dec_len: int | None,
     n_threads: int | None = None,
 ) -> MoonshineDynamic | MoonshineStatic:
     models, kind = find_models(model_dir)
@@ -281,21 +241,7 @@ def load_moonshine(
         )
 
     if is_static:
-        if kind == "vmfb":
-            if not isinstance(max_inp_len, int) or not isinstance(max_dec_len, int):
-                raise ValueError(
-                    f"Valid maximum input length and maximum decoder length are required for static VMFB models, received ({max_inp_len}, {max_dec_len})"
-                )
-            return MoonshineStatic.from_vmfb(
-                encoder,
-                gen_encoder_cache,
-                decoder,
-                model_size,
-                max_inp_len,
-                max_dec_len,
-                n_threads=n_threads,
-            )
-        elif kind == "tflite":
+        if kind == "tflite":
             return MoonshineStatic.from_tflite(
                 encoder, gen_encoder_cache, decoder, model_size, n_threads=n_threads
             )
@@ -303,13 +249,6 @@ def load_moonshine(
             encoder, gen_encoder_cache, decoder, model_size, n_threads=n_threads
         )
 
-    if kind == "vmfb":
-        return MoonshineDynamic(
-            VMFBInferenceRunner(encoder, n_threads=n_threads),
-            VMFBInferenceRunner(decoder_merged, n_threads=n_threads, function="merged"),
-            model_size,
-            max_inp_len,
-        )
     return MoonshineDynamic.from_onnx(encoder, decoder_merged, model_size, max_inp_len, n_threads=n_threads)
 
 

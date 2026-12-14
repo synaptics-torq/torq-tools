@@ -8,11 +8,10 @@ from ._inference import SmolLM2Dynamic, SmolLM2Static, _repo_id_for_size
 def _find_local_assets(model_path: str) -> tuple[Path | None, Path | None]:
     """Nearest (config.json, tokenizer.json) staged next to the model.
 
-    Every exporter stages both into the variant dir — the model's own dir
-    (ONNX) or its parent (the compiled/ vmfb) — so a deploy laid out as the
-    whole variant dir needs no HF download. The walk is bounded to those two
-    dirs: an unbounded one could pick up a sibling model's assets from a
-    higher-level dir and build the KV cache from the wrong layer count.
+    Exported variants stage both files locally for offline inference. The walk
+    is bounded to the model's directory and its parent. Looking beyond those
+    directories could pick up a sibling model's assets and build the KV cache
+    from the wrong layer count.
     """
     model_parent = Path(model_path).resolve().parent
     for parent in (model_parent, model_parent.parent):
@@ -49,9 +48,7 @@ def infer_smollm2(args: argparse.Namespace):
     else:
         model_cls = SmolLM2Dynamic
 
-    is_vmfb = str(args.model).endswith(".vmfb")
-    loader = model_cls.from_vmfb if is_vmfb else model_cls.from_onnx
-    smollm = loader(**model_args)
+    smollm = model_cls.from_onnx(**model_args)
     for inp in inputs:
         out = smollm.run(inp, args.max_gen_tokens)
         print(out)

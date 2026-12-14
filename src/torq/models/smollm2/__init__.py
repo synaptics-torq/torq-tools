@@ -48,7 +48,7 @@ def add_smollm2_infer_args(parser: argparse.ArgumentParser):
         "-m", "--model",
         type=str,
         required=True,
-        metavar=".onnx | .vmfb",
+        metavar="ONNX",
         help="Path to SmolLM2 model",
     )
     parser.add_argument(

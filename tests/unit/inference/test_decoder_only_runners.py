@@ -3,8 +3,6 @@
 
 from pathlib import Path
 from dataclasses import replace
-import json
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,7 +13,7 @@ from torq.inference.transformers import (
     DynamicDecoderOnlyRunner,
     StaticDecoderOnlyRunner,
 )
-from torq.models.gemma3._inference import Gemma3Dynamic, Gemma3Static
+from torq.models.gemma3._inference import Gemma3Dynamic
 from torq.models.liquid._inference import LiquidStatic
 from torq.models.smollm2._inference import SmolLM2Dynamic
 
@@ -336,8 +334,7 @@ def test_smollm2_stop_rules_are_preserved():
     assert runner._stop_decoding(7, [7]) is None
 
 
-def test_symbolic_prefill_chunks_one_model_and_checks_context(tmp_path):
-
+def test_symbolic_prefill_chunks_one_model_and_checks_context(monkeypatch):
     class ReadOnlyRunner(_FakeRunner):
         def infer(self, inputs):
             logits, *_ = super().infer(inputs)
@@ -346,8 +343,7 @@ def test_symbolic_prefill_chunks_one_model_and_checks_context(tmp_path):
             return [logits, rows, rows.copy()]
 
     model = ReadOnlyRunner()
-    model.model_path = tmp_path / "model.onnx"
-    model._invoker = SimpleNamespace(vm_function=SimpleNamespace(reflection={"torq.batch_sizes": "1,3"}))
+    monkeypatch.setattr("torq.inference.transformers.batch_prefill_sizes", lambda model: (1, 3))
     runner = _DemoStatic(model)
     sampled = []
     runner.sample_next_token = lambda logits: sampled.append(logits) or 0
@@ -370,10 +366,9 @@ def test_symbolic_prefill_chunks_one_model_and_checks_context(tmp_path):
         _DemoStatic(model, prefill_model=_FakeRunner(), prefill_size=3)
 
 
-def test_symbolic_split_head_receives_only_final_hidden_row(tmp_path):
+def test_symbolic_split_head_receives_only_final_hidden_row(monkeypatch):
     model = _HiddenStateRunner()
-    model.model_path = tmp_path / "model.onnx"
-    model._invoker = SimpleNamespace(vm_function=SimpleNamespace(reflection={"torq.batch_sizes": "1,2"}))
+    monkeypatch.setattr("torq.inference.transformers.batch_prefill_sizes", lambda model: (1, 2))
     head = _FakeLMHead(3)
     runner = _DemoStatic(model, lm_head=head)
     sampled = []
@@ -442,33 +437,6 @@ def test_static_runner_wraps_each_ring_independently(count, expected):
     np.testing.assert_array_equal(runner._kv_cache["conv"], conv)
 
 
-@pytest.mark.parametrize("sizes", ["3,8", "1,1", "1,0", "1,invalid", 8])
-def test_symbolic_reflection_needs_distinct_sizes_including_decode(sizes):
-    runner = SimpleNamespace(
-        _invoker=SimpleNamespace(vm_function=SimpleNamespace(reflection={"torq.batch_sizes": sizes}))
-    )
-    with pytest.raises(ValueError, match="including 1"):
-        batch_prefill_sizes(runner)
-
-
-def test_symbolic_vmfb_reflection_supplies_chunk_sizes(tmp_path):
-    model = tmp_path / "transformer.vmfb"
-    invoker = SimpleNamespace(
-        vm_function=SimpleNamespace(
-            reflection={"torq.batch_sizes": "1,3,8"}
-        )
-    )
-    runner = SimpleNamespace(
-        model_path=model,
-        _invoker=invoker,
-    )
-    assert batch_prefill_sizes(runner) == (1, 3, 8)
-    fake_model = _FakeRunner()
-    fake_model.model_path = model
-    fake_model._invoker = invoker
-    assert _DemoStatic(fake_model)._batch_prefill_sizes == (1, 3, 8)
-
-
 def test_symbolic_onnx_uses_validation_sizes_without_config(tmp_path):
     import onnx
     from torq.inference.runners import ORTInferenceRunner
@@ -484,36 +452,37 @@ def test_symbolic_onnx_uses_validation_sizes_without_config(tmp_path):
     assert batch_prefill_sizes(ORTInferenceRunner(path)) == (1, 3, 8)
 
 
-def test_vmfb_ignores_legacy_config_sizes(tmp_path):
-    model = tmp_path / "transformer.vmfb"
-    (tmp_path / "config.json").write_text(json.dumps({"batch_prefill_sizes": [1, 8]}))
-    runner = SimpleNamespace(model_path=model)
-    assert batch_prefill_sizes(runner) == ()
+@pytest.mark.parametrize("name", ["transformer.vmfb", "lm_head.vmfb.trim"])
+def test_ort_runner_rejects_compiled_models(tmp_path, name):
+    from torq.inference.runners import ORTInferenceRunner
+
+    with pytest.raises(ValueError, match="Run compiled VMFBs with torq-examples"):
+        ORTInferenceRunner(tmp_path / name)
 
 
-@pytest.mark.parametrize("runner_class", [Gemma3Static, LiquidStatic])
-def test_vmfb_loader_ignores_fixed_size_companion(tmp_path, monkeypatch, runner_class):
-    model_path = tmp_path / "transformer.vmfb"
-    model_path.with_name("transformer_prefill.vmfb").touch()
-    loaded = []
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_qwen_cli_loads_onnx(dynamic, monkeypatch, capsys):
+    import argparse
 
-    def load(path, **kwargs):
-        loaded.append(path)
-        return _FakeRunner()
+    from torq.models.qwen.infer import QwenDynamic, QwenStatic, add_qwen_infer_args, infer_qwen
 
-    monkeypatch.setattr(f"{runner_class.__module__}.VMFBInferenceRunner", load)
+    class Runner:
+        def run(self, prompt, max_gen_tokens):
+            assert max_gen_tokens == 32
+            return prompt
 
-    class Runner(runner_class):
-        def __init__(self, model, **kwargs):
-            assert "prefill_model" not in kwargs
+    def load(model_path, *, max_inp_len, max_gen_tokens, n_threads):
+        assert (model_path, max_inp_len, max_gen_tokens, n_threads) == ("model.onnx", None, 32, 2)
+        return Runner()
 
-    Runner.from_vmfb(model_path, max_gen_tokens=64)
-    assert loaded == [model_path]
+    model_cls = QwenDynamic if dynamic else QwenStatic
+    monkeypatch.setattr(model_cls, "from_onnx", staticmethod(load))
+    parser = argparse.ArgumentParser()
+    add_qwen_infer_args(parser)
+    args = ["-m", "model.onnx", "--max-gen-tokens", "32", "-j", "2", "Hello"]
+    if dynamic:
+        args.append("--dynamic-model")
 
+    infer_qwen(parser.parse_args(args))
 
-def test_static_runner_rejects_vmfb_prefill_companion():
-    from torq.inference.runners import VMFBInferenceRunner
-
-    companion = VMFBInferenceRunner.__new__(VMFBInferenceRunner)
-    with pytest.raises(ValueError, match="Fixed-size VMFB prefill companions"):
-        _DemoStatic(_FakeRunner(), prefill_model=companion, prefill_size=64)
+    assert capsys.readouterr().out == "Hello\n"

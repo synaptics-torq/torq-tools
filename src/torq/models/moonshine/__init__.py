@@ -100,7 +100,7 @@ def add_moonshine_infer_args(parser: argparse.ArgumentParser):
         type=str,
         required=True,
         metavar="DIR",
-        help="Path to Moonshine model directory",
+        help="Path to the Moonshine ONNX or TFLite model directory",
     )
     parser.add_argument(
         "-s", "--model-size",
@@ -112,12 +112,7 @@ def add_moonshine_infer_args(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--max-inp-len",
         type=int,
-        help="Maximum input length (required for static VMFB models)",
-    )
-    parser.add_argument(
-        "--max-dec-len",
-        type=int,
-        help="Maximum decoder length (required for static VMFB models)",
+        help="Maximum input length for dynamic ONNX models",
     )
     add_common_args(parser)
     add_logging_args(parser)

@@ -27,7 +27,6 @@ def infer_liquid(args: argparse.Namespace):
             model_args["tokenizer_path"] = str(tok)
             break
 
-    is_vmfb = str(args.model).endswith(".vmfb")
     if not args.dynamic_model:
         if not args.max_gen_tokens:
             raise ValueError("`--max-gen-tokens` is required for static models")
@@ -37,8 +36,7 @@ def infer_liquid(args: argparse.Namespace):
         model_cls = LiquidDynamic
         model_args["max_gen_tokens"] = args.max_gen_tokens
 
-    loader = model_cls.from_vmfb if is_vmfb else model_cls.from_onnx
-    liquid = loader(**model_args)
+    liquid = model_cls.from_onnx(**model_args)
     for inp in inputs:
         out = liquid.run(inp, args.max_gen_tokens)
         print(out)

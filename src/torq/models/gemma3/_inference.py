@@ -20,7 +20,6 @@ except ImportError:
 from ...inference.runners import (
     InferenceRunner,
     ORTInferenceRunner,
-    VMFBInferenceRunner,
 )
 from ...inference.transformers import (
     DecoderOnlyConfig,
@@ -224,26 +223,6 @@ class Gemma3Dynamic(Gemma3Base, DynamicDecoderOnlyRunner):
             tools=tools,
         )
 
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        tools: list[dict] | None = None,
-    ) -> "Gemma3Dynamic":
-        return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            tools=tools,
-        )
-
 
 class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
     def __init__(
@@ -343,35 +322,6 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
             ),
             prefill_model=prefill_model,
             prefill_size=prefill_size,
-        )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_gen_tokens: int,
-        max_inp_len: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        combined_kv_io: bool = True,
-        lm_head_path: str | os.PathLike | None = None,
-        tools: list[dict] | None = None,
-    ) -> "Gemma3Static":
-        model = VMFBInferenceRunner(model_path, n_threads=n_threads)
-        lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.vmfb*")
-        return cls(
-            model,
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            tools=tools,
-            combined_kv_io=combined_kv_io,
-            lm_head=(
-                VMFBInferenceRunner(lm_head_path, n_threads=n_threads)
-                if lm_head_path else None
-            ),
         )
 
     @staticmethod

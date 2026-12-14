@@ -90,43 +90,15 @@ The split runtime is intended for memory-constrained Torq targets.
 
 Symbolic [batched prefill](../README.md#batched-prefill) uses an unpartitioned decoder with optional split LM head. The default falls back to static decode with a warning under `--split-model`; an explicit batch-prefill request rejects that combination.
 
-The `--split-vmfb-dir` inference option expects a self-contained directory containing the split VMFBs and required runtime assets.
-
 ## Inference
 
-Run a split Qwen runtime with:
+Run an exported ONNX decoder with one or more prompts.
 
 ```sh
 torq-infer-model qwen \
-    --split-vmfb-dir /path/to/static \
-    --max-gen-tokens 256 \
-    "What is machine learning?"
-```
-
-Multiple prompts can be supplied:
-
-```sh
-torq-infer-model qwen \
-    --split-vmfb-dir /path/to/static \
+    -m /path/to/transformer.onnx \
     --max-gen-tokens 256 \
     "What is machine learning?" \
     "Explain neural networks."
 ```
 
-Equivalent module form:
-
-```sh
-python -m src.torq.models.infer_model qwen \
-    --split-vmfb-dir /path/to/static \
-    --max-gen-tokens 256 \
-    "What is machine learning?"
-```
-
-For a single Qwen VMFB, use `--model`:
-
-```sh
-torq-infer-model qwen \
-    -m /path/to/model.vmfb \
-    --max-gen-tokens 256 \
-    "Hello"
-```

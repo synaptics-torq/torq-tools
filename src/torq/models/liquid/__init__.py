@@ -138,7 +138,7 @@ def add_liquid_infer_args(parser: argparse.ArgumentParser):
         "-m", "--model",
         type=str,
         required=True,
-        metavar=".onnx | .vmfb",
+        metavar="ONNX",
         help="Path to Liquid LFM2.5 model",
     )
     parser.add_argument(

@@ -149,14 +149,13 @@ The compiled models run in bf16: each model's validated compile flags (`compile_
 > [!IMPORTANT]
 > Torq v3.0.0 removes support for separate fixed-size `transformer_prefill.vmfb` models. The regular `transformer.vmfb` now supports dynamic batch sizes. In torq-examples, use `--no-batch-prefill` to force single-token prefill. The demo runtime and setup instructions are in [torq-examples](https://github.com/synaptics-torq/torq-examples).
 
-You can run inference directly using helper scripts that support multiple runtimes.
+Use the torq-tools inference commands for ONNX and, for Moonshine, TFLite. Use [torq-examples](https://github.com/synaptics-torq/torq-examples) to run compiled VMFBs on the board.
 ```
 python -m src.torq.models.<model>.infer ...
 ```
-Example: run Moonshine inference with ONNX and VMFB backends:
+Run Moonshine inference with ONNX:
 ```bash
 python -m src.torq.models.moonshine.infer apostle.wav -m models/moonshine_tiny_onnx/ -s tiny
-python -m src.torq.models.moonshine.infer apostle.wav -m models/moonshine_iree_onnx/ -s tiny --max-inp-len 80000 --max-dec-len 30
 ```
 Example: run Moonshine Streaming inference (point `-m` at an export dir containing
 `encoder.onnx`, `decoder.onnx`, the `*.npy` LUTs and `tokenizer.json`):
@@ -182,7 +181,6 @@ torq-export-model moonshine_streaming --chunk-len 1280
 
 # run inference
 torq-infer-model moonshine apostle.wav -m models/moonshine_tiny_onnx/ -s tiny
-torq-infer-model moonshine apostle.wav -m models/moonshine_iree_onnx/ -s tiny --max-inp-len 80000 --max-dec-len 30
 torq-infer-model moonshine_streaming apostle.wav -m models/moonshine_streaming_static/ -s tiny
 ```
 

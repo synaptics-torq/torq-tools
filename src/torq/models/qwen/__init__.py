@@ -110,8 +110,8 @@ def add_qwen_infer_args(parser: argparse.ArgumentParser) -> None:
         "-m",
         "--model",
         type=str,
-        required=False,
-        metavar=".onnx | .vmfb",
+        required=True,
+        metavar="ONNX",
         help="Path to the Qwen model",
     )
     parser.add_argument(
@@ -130,11 +130,5 @@ def add_qwen_infer_args(parser: argparse.ArgumentParser) -> None:
         default=False,
         help="Run a dynamic model",
     )
-    parser.add_argument(
-        "--split-vmfb-dir",
-        type=str,
-        help="Self-contained directory containing split Qwen VMFBs and runtime assets",
-    )
-
     add_common_args(parser)
     add_logging_args(parser)

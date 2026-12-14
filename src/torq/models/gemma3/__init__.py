@@ -117,7 +117,7 @@ def add_gemma3_infer_args(parser: argparse.ArgumentParser):
         "-m", "--model",
         type=str,
         required=True,
-        metavar=".onnx | .vmfb",
+        metavar="ONNX",
         help="Path to Gemma3 model",
     )
     parser.add_argument(

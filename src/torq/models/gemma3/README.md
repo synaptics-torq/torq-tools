@@ -129,10 +129,10 @@ For separate quantization, sensitivity analysis, mixed precision, compilation an
 
 ## Inference
 
-Run the exported model (ONNX or VMFB) with a prompt:
+Run the exported ONNX model with a prompt:
 
 ```sh
-torq-infer-model gemma3 -m /path/to/model.vmfb --instruct-model "Capital of France?"
+torq-infer-model gemma3 -m /path/to/transformer.onnx --max-gen-tokens 256 --instruct-model "Capital of France?"
 # module form: python -m torq.models.gemma3.infer …
 ```
 

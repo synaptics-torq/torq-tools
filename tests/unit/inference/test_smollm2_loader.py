@@ -119,59 +119,6 @@ def test_static_runner_falls_back_to_the_repo_id_download(tmp_path, monkeypatch)
     ]
 
 
-def test_infer_smollm2_selects_the_vmfb_loader_for_vmfb_inputs(tmp_path, monkeypatch):
-    """A .vmfb path must select from_vmfb (the board runner), as the -m
-    metavar always advertised — not the ONNX/ORT runner."""
-    import argparse
-
-    import torq.models.smollm2._inference as si
-    from torq.models.smollm2.infer import infer_smollm2
-
-    _write_assets(tmp_path)
-    model = tmp_path / "model.vmfb"
-    model.write_bytes(b"vmfb")
-
-    runners = []
-
-    class _FakeVMFB:
-        input_shapes = {}
-
-        def __init__(self, model_path, n_threads=None):
-            runners.append(str(model_path))
-            self.model_path = model_path
-
-        def infer(self, inputs):
-            logits = np.zeros((1, 1, 4), dtype=np.float32)
-            logits[0, 0, 2] = 1.0  # eos -> the run stops after one step
-            cache = [
-                np.asarray(v)
-                for k, v in inputs.items()
-                if k.startswith("past_key_values.")
-            ]
-            return [logits, *cache]
-
-    def _no_ort(*args, **kwargs):
-        raise AssertionError("ORT runner selected for a .vmfb input")
-
-    monkeypatch.setattr(si, "VMFBInferenceRunner", _FakeVMFB)
-    monkeypatch.setattr(si, "ORTInferenceRunner", _no_ort)
-    monkeypatch.setattr(si, "_load_tokenizer", lambda path: _FakeTokenizer())
-
-    args = argparse.Namespace(
-        inputs=["Hello"],
-        model=str(model),
-        model_size="135M",
-        max_inp_len=None,
-        threads=None,
-        instruct_model=False,
-        dynamic_model=False,
-        max_gen_tokens=8,
-    )
-    infer_smollm2(args)
-
-    assert runners == [str(model)]
-
-
 def test_infer_smollm2_forwards_size_and_local_assets(tmp_path, monkeypatch):
     """The CLI used to drop -s entirely (dead arg): the runner must be built
     against the 360M repo and the staged assets, not the 135M default."""
@@ -228,18 +175,15 @@ def test_infer_smollm2_forwards_size_and_local_assets(tmp_path, monkeypatch):
     assert built["tokenizer_path"] == str(tok)
 
 
-@pytest.mark.parametrize("extension", ["onnx", "vmfb"])
-def test_split_head_is_discovered_next_to_transformer(tmp_path, monkeypatch, extension):
+def test_split_head_is_discovered_next_to_transformer(tmp_path, monkeypatch):
     import torq.models.smollm2._inference as si
 
     cfg, tok = _write_assets(tmp_path)
-    model = tmp_path / f"transformer.{extension}"
-    head = tmp_path / f"lm_head.{extension}"
+    model = tmp_path / "transformer.onnx"
+    head = tmp_path / "lm_head.onnx"
     model.touch()
     head.touch()
     monkeypatch.setattr(si, "ORTInferenceRunner", lambda path, **kwargs: _FakeModel(path))
-    monkeypatch.setattr(si, "VMFBInferenceRunner", lambda path, **kwargs: _FakeModel(path))
     monkeypatch.setattr(si, "_load_tokenizer", lambda path: _FakeTokenizer())
-    loader = getattr(SmolLM2Static, f"from_{extension}")
-    runner = loader(model, max_gen_tokens=8, config_path=cfg, tokenizer_path=tok)
+    runner = SmolLM2Static.from_onnx(model, max_gen_tokens=8, config_path=cfg, tokenizer_path=tok)
     assert runner._lm_head.model_path == head

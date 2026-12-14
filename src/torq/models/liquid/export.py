@@ -1149,9 +1149,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
 
     def validate_onnx(self, n_iters: int = 3):
         """Light-weight validation: compare static fp32 ONNX vs source ONNX.
-
-        bf16 cannot be validated under onnxruntime; the user must use the
-        compiled .vmfb via VMFBInferenceRunner for end-to-end bf16 testing.
         """
         prompts = [
             "Hello",

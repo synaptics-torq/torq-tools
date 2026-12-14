@@ -50,11 +50,6 @@ torq-synaptics-audio = "torq.models.synaptics_audio.__main__:main"
 moonshine = [
     "soundfile",
     "torchcodec",
-    "whisper-openai",
-    "jiwer",
-    "openpyxl",
-    "pandas",
-    "tqdm",
 ]
 all = ["torq-tools[moonshine]"]
 

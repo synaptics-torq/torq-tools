@@ -20,7 +20,6 @@ except ImportError:
 from ...inference.runners import (
     InferenceRunner,
     ORTInferenceRunner,
-    VMFBInferenceRunner,
 )
 from ...inference.transformers import (
     DecoderOnlyConfig,
@@ -98,7 +97,7 @@ class LiquidBase:
         """Whether the loaded model declares a graph input called `name`.
 
         Falls back to `default` for runners that cannot report their
-        signature (e.g. VMFB, which is fed positionally).
+        signature.
         """
         if self._input_names is None:
             return default
@@ -196,28 +195,6 @@ class LiquidDynamic(LiquidBase, DynamicDecoderOnlyRunner):
     ) -> "LiquidDynamic":
         return cls(
             ORTInferenceRunner(model_path, n_threads=n_threads),
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            config_path=config_path,
-            tokenizer_path=tokenizer_path,
-        )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        config_path: str | os.PathLike | None = None,
-        tokenizer_path: str | os.PathLike | None = None,
-    ) -> "LiquidDynamic":
-        return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
             max_prompt_tokens=max_inp_len,
             max_gen_tokens=max_gen_tokens,
             instruct_model=instruct_model,
@@ -405,37 +382,6 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
             prefill_size=prefill_size,
             lm_head=(
                 ORTInferenceRunner(lm_head_path, n_threads=n_threads)
-                if lm_head_path else None
-            ),
-        )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_gen_tokens: int,
-        max_inp_len: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        combined_kv_io: bool = True,
-        config_path: str | os.PathLike | None = None,
-        tokenizer_path: str | os.PathLike | None = None,
-        lm_head_path: str | os.PathLike | None = None,
-    ) -> "LiquidStatic":
-        model = VMFBInferenceRunner(model_path, n_threads=n_threads)
-        lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.vmfb*")
-        return cls(
-            model,
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            combined_kv_io=combined_kv_io,
-            config_path=config_path,
-            tokenizer_path=tokenizer_path,
-            lm_head=(
-                VMFBInferenceRunner(lm_head_path, n_threads=n_threads)
                 if lm_head_path else None
             ),
         )
