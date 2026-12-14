@@ -43,7 +43,7 @@ def test_runtime_assets_survive_all_export_stages(tmp_path, monkeypatch, static,
     monkeypatch.setattr(exporter, "make_static", lambda: None)
 
     def write_flags(directory, **kwargs):
-        (directory / "compile_flags.json").write_text(directory.name)
+        (directory / "compile_flags.json").write_text(json.dumps({"flags": [directory.name]}))
 
     monkeypatch.setattr(exporter, "_write_compile_flags_snapshot", write_flags)
     monkeypatch.setattr(me, "export_torq", lambda *args, **kwargs: None)
@@ -63,7 +63,7 @@ def test_runtime_assets_survive_all_export_stages(tmp_path, monkeypatch, static,
         if directory.name == "compiled":
             assert not (directory / "compile_flags.json").exists()
         else:
-            assert (directory / "compile_flags.json").read_text() == directory.name
+            assert json.loads((directory / "compile_flags.json").read_text())["flags"] == [directory.name]
     expected = tmp_path / "expected.npy"
     dtype = ml_dtypes.bfloat16 if convert_io else np.float32
     np.save(expected, np.ones((2, 4), dtype=dtype))

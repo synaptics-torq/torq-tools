@@ -402,13 +402,6 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             inputs=[cur_len_2d, [0]],
             outputs=[gs.Variable(cur_len_2d.name + "_squeezed", dtype=np.int64, shape=[1])],
         )[0]
-        cur_len_scalar = graph.layer(
-            name="current_len_to_scalar",
-            op="Squeeze",
-            inputs=[cur_len, [0]],
-            outputs=[gs.Variable(cur_len.name + "_squeezed", dtype=np.int64, shape=[])],
-        )[0]
-
         editor.apply_specs(
             blocks["model.static (KV cache)"],
             self._harness,
@@ -645,7 +638,6 @@ def export_gemma3_from_args(args: argparse.Namespace):
     if weight_quantization and args.dynamic_quantize:
         logger.info("--dynamic-quantize: the weights are not quantized to %s", weight_quantization)
         weight_quantization = None
-    gptq_checkpoint = _resolve_gptq_checkpoint(args, weight_quantization)
     exporter = Gemma3ModelExporter(
         args.model_size,
         args.instruct_model,
@@ -666,7 +658,6 @@ def export_gemma3_from_args(args: argparse.Namespace):
         trim_byte_fallback=args.trim_byte_fallback,
         split_weights=args.split_weights,
         weight_quantization=weight_quantization,
-        gptq_checkpoint=gptq_checkpoint,
     )
     from ...model_export.prefill import configure_batch_prefill
     configure_batch_prefill(exporter, args)
@@ -674,6 +665,7 @@ def export_gemma3_from_args(args: argparse.Namespace):
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))
         return
+    exporter._gptq_checkpoint = _resolve_gptq_checkpoint(args, weight_quantization)
     exporter.export_onnx(validate=not args.skip_validation, cleanup=not args.no_onnx_cleanup)
     if args.dynamic_quantize:
         exporter.dynamic_quantize_models(

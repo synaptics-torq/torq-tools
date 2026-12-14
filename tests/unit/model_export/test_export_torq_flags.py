@@ -3,6 +3,8 @@
 
 """Derived compile flags preserve user overrides and stage runtime assets."""
 
+import sys
+
 import ml_dtypes
 import numpy as np
 import onnx
@@ -10,6 +12,7 @@ import onnx_graphsurgeon as gs
 import pytest
 
 import torq.model_export.onnx as me
+from torq.utils import compile as tc
 from support.model_export import StubExporter
 
 pytestmark = pytest.mark.unit
@@ -77,14 +80,51 @@ def test_existing_nss_flag_is_not_duplicated(tmp_path, monkeypatch):
     assert calls == [["--torq-max-nss-programs-size", "999"]]
 
 
-def test_symbolic_decoder_drops_run_derived_nss_flag(tmp_path, monkeypatch):
+def test_symbolic_decoder_replaces_run_derived_nss_budget(tmp_path, monkeypatch):
     calls = _fake_compile(monkeypatch)
     monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
     exporter = _exporter(tmp_path, ["--torq-max-nss-programs-size", "402653184"])
     exporter._symbolic_prefill, exporter._batch_prefill_sizes = True, (1, 4)
     exporter.export_torq()
 
-    assert calls == [["--iree-scheduling-optimize-bindings=false", "--torq-batch-sizes=1,4"]]
+    assert calls == [[
+        "--torq-max-nss-programs-size=33554432", "--iree-scheduling-optimize-bindings=false",
+        "--torq-batch-sizes=1,4",
+    ]]
+
+
+def test_standalone_recompile_reuses_exact_component_flags(tmp_path, monkeypatch):
+    calls = _fake_compile(monkeypatch)
+    monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
+    exporter = StubExporter(tmp_path, {"model": _tiny_model(), "lm_head": _tiny_model()})
+    exporter.export_onnx(validate=False, cleanup=False)
+    exporter._symbolic_prefill = True
+    exporter._batch_prefill_sizes = (1, 4)
+    exporter.export_torq(torq_compile_args=["--torq-disable-slicing"])
+    pipeline_flags = calls.copy()
+    calls.clear()
+    monkeypatch.setattr(tc, "export_onnx_to_mlir", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tc, "compile_mlir_for_vm", lambda *args: calls.append(args[3]))
+    for path in exporter._export_paths.values():
+        monkeypatch.setattr(sys, "argv", ["compile", str(path)])
+        tc.main()
+    assert calls == pipeline_flags
+    assert "--torq-batch-sizes=1,4" in calls[0]
+    assert calls[1] == ["--torq-disable-slicing"]
+
+
+def test_partial_recompile_keeps_skipped_component_flags(tmp_path, monkeypatch):
+    _fake_compile(monkeypatch)
+    monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
+    exporter = StubExporter(tmp_path, {"model": _tiny_model(), "lm_head": _tiny_model()})
+    exporter.export_onnx(validate=False, cleanup=False)
+    exporter._symbolic_prefill = True
+    exporter._batch_prefill_sizes = (1, 4)
+    exporter.export_torq()
+    exporter.export_torq(skip=["model"])
+    root = exporter._export_paths["model"].parent
+    components = tc.read_compile_flags_file(root / tc.COMPILE_FLAGS_FILE)["components"]
+    assert "--torq-batch-sizes=1,4" in components[exporter._export_paths["model"].stem]
 
 
 def test_convert_io_flag_stages_runtime_dtype_artefacts(tmp_path, monkeypatch):

@@ -8,7 +8,7 @@ Model recipes: [Qwen](qwen/README.md), [Gemma 3 / FunctionGemma](gemma3/README.m
 
 Install the project in a virtual environment as described in [CONTRIBUTING.md](../../../CONTRIBUTING.md#development-environment). Authenticate with `hf auth login` or set `HF_TOKEN` for private or gated Hugging Face repositories. Source models are downloaded on first use unless a local source is supplied.
 
-A normal run loads or exports source ONNX, makes the model static, applies graph edits, optionally quantizes or converts dtypes, then compiles to Torq VMFB. Exporters that support validation compare the edited model with the source. See the model guides for supported validation, defaults and limitations.
+A normal run loads or exports source ONNX, makes the model static or prepares a symbolic decoder, applies graph edits, optionally quantizes, then compiles to Torq VMFB. Exporters that support validation compare the edited model with the source. See the model guides for supported validation, defaults and limitations.
 
 ## Common export flags
 
@@ -75,33 +75,38 @@ Model guides show the exact directory trees. Topology selectors such as vocabula
 
 The shared exporter puts `.vmfb` and imported `.mlir` files in that variant's `compiled/` directory. The `.mlir` files are diagnostic artifacts and are unnecessary on the board. Qwen uses its own Torq output layout, shown in its guide.
 
-Configuration, tokenizer files, chat templates, embeddings and vocabulary tables accompany the variants. When compiler flags include `--torq-convert-io-dtype`, `compiled/` receives runtime-dtype tables (bf16 embeddings and int32 token IDs); variant-root tables retain the host ONNX dtype. Ship the tables beside the VMFB that consumes them.
+Configuration, tokenizer files, chat templates, embeddings and vocabulary tables accompany the variants. When compiler flags include `--torq-convert-io-dtype`, `compiled/` receives runtime-dtype tables (bf16 embeddings and int32 token IDs). Ship the tables beside the VMFB that consumes them.
 
 ## Batched prefill
 
 LFM2.5, Gemma 3 (including FunctionGemma), Qwen, SmolLM2 and the LFM2-VL text decoder can export one decoder with symbolic token count `sequence_length`. Batch remains 1; position inputs and state capacities stay static. One compiled function supports decode (`S=1`) and the selected prompt chunk sizes. Split LM heads and vision components keep their own static entry points.
 
-Compile runs enable automatic size selection by default for converted decoders. The DMA projection probe runs on the final quantized/converted graph; it needs a supported compiler. ONNX validation runs before the probe, so it prefills the symbolic decoder with chunk sizes 1, 3 and 8 instead; the graph is the same for every size. Explicit sizes are distinct positive integers; decode size 1 is added automatically:
+From the host export environment, build LFM2.5 230M with explicit sizes for a first board run:
 
 ```sh
-torq-export-model liquid -s 230m --extract-embeddings --split-lm-head --batch-prefill-sizes 1,32,64
+torq-export-model liquid -s 230m --batch-prefill-sizes 8,32
 ```
 
-ONNX-only exports default to static decode. To save a symbolic ONNX without compiling, provide explicit sizes:
+The export adds decode size 1 and writes `transformer.vmfb`, `lm_head.vmfb`, the config and tokenizer files, and `token_embeddings.npy` under `models/liquid-2p5-230m/export/split_lm_head/fp32/static/compiled/`. Copy those runtime files together to the board. From the `torq-examples` root on the board, with the matching runtime wheel installed, run:
 
 ```sh
-torq-export-model liquid -s 230m --extract-embeddings --split-lm-head --batch-prefill-sizes 1,8 --skip-torq
+python LiquidAI/LiquidAI-LFM2.5/src/infer.py -m /path/to/bundle/transformer.vmfb \
+    --instruct-model --no-refresh
 ```
 
-Use `--no-batch-prefill` for the ordinary static decode pipeline. The former integer `--batch-prefill N` syntax is replaced by `--batch-prefill-sizes`. `--batch-prefill` and `--no-batch-prefill` are boolean switches. Transformer partitioning through Qwen's `--split-model` is incompatible with the one-decoder contract; optional `--split-lm-head` remains supported.
+Startup logs the active chunk sizes. Use a prompt of at least eight tokens to exercise a batch in this example. Repeat with `--no-batch-prefill` for a single-token comparison on the same VMFB.
 
-The compiler must advertise `--torq-batch-sizes` in `torq-compile --help`. Otherwise the default falls back to static decode with a warning, and an explicit `--batch-prefill` or `--batch-prefill-sizes` fails. Use a compiler/runtime build supporting dynamic signatures (`None` in runtime tensor shapes) and shared weight tiles. The exporter passes `--torq-batch-sizes=1,...` only to the decoder. Its current symbolic path also disables IREE binding fusion with `--iree-scheduling-optimize-bindings=false`: binding fusion corrupts dynamic state outputs in the supported development compiler. Explicit conflicting size flags or binding-fusion overrides fail rather than producing inconsistent artifacts.
+For automatic sizing, replace `--batch-prefill-sizes 8,32` with `--batch-prefill`. The [size probe](../model_export/doc/prefill_sizes.md) measures projections from the final decoder graph, can take several minutes on a cold cache, and writes its report under the model directory's `prefill-probes/`. A failed probe asks for explicit sizes. ONNX-only export defaults to static decode. Pass explicit sizes with `--skip-torq` to save symbolic ONNX, then pass the sizes to the compiler if compiling the ONNX separately. Sizes must be distinct positive integers within `--max-gen-tokens` (the context capacity), with at least one size greater than 1.
 
-Development compiler wheels use timestamp versions such as `0.dev0+...`. For symbolic exports these use the latest model flag entry with a warning, followed by component flags and user overrides. This keeps the required model flags available while the feature compiler is built from its development branch.
+Use `--no-batch-prefill` to export a static decoder. Use a separate `--models-dir` when keeping both builds, since static and dynamic batch-prefill builds use the same output layout. The former `--batch-prefill N` syntax is now `--batch-prefill-sizes N`. Qwen's `--split-model` is incompatible with batch prefill. `--split-lm-head` is supported.
 
-Symbolic decoders omit the model's NSS program-space setting, which was sized for unbatched graphs, and use the compiler default. An explicit `--compile-flags --torq-max-nss-programs-size=...` keeps the requested budget; set it if compilation reports insufficient NSS program space.
+Use compiler and board runtime wheels from the same release or source revision. The compiler must list `--torq-batch-sizes` in `torq-compile --help`. Compile runs default to automatic sizing when the compiler supports the flag. Otherwise they warn and fall back to static decode. Explicit batch-prefill requests fail if the flag is unavailable. When building locally, set `TORQ_WHEEL_VERSION` for `scripts/build_compiler_wheel.sh` to match a version in the model's `compile_flags.json`. A timestamped development wheel uses the latest model flags for symbolic exports and logs the selected version.
 
-The compiler stores `torq.batch_sizes`, including 1, in each ABI entry point's VMFB reflection. Stage the VMFB alongside the model's `config.json` and runtime tables. The runner uses the same decoder function for every call, takes the largest supported chunk that fits the remaining prompt, advances position and updates every state, then decodes one token at a time. Calls with unsupported sizes fail in the compiled function. One `main` entry point handles prefill and decode, with the context bound enforced for both.
+The exporter passes `--torq-batch-sizes=1,...` and `--iree-scheduling-optimize-bindings=false` to the decoder only. The latter protects dynamic state outputs on affected compiler builds. Tiling diagnostics can include rejected candidate layouts. The exporter reports each VMFB path after a successful compile and saves the effective flags for each ONNX component in `compile_flags.json`.
+
+On `--torq-hw SL2610` targets (the default), symbolic decoders reserve 32 MiB for NSS programs to cover multiple compiled sizes. Other targets use the compiler default. Use `--compile-flags --torq-max-nss-programs-size=...` to supply a budget in bytes if compilation reports insufficient NSS program space. The diagnostic reports the remaining space after earlier specializations have been allocated.
+
+The compiler stores `torq.batch_sizes` in the decoder entry point's VMFB reflection. The runner takes the largest supported chunk that fits the remaining prompt, advances position and updates its state, then decodes one token at a time.
 
 ## Read-only KV cache
 

@@ -1016,6 +1016,7 @@ class QwenModelExporter(OnnxModelExporterBase):
         variant = self._quantize_dir if self._weight_quantization else self._export_dir
         self._stage_compiled_assets({variant}, common_flags + list(torq_compile_args or []))
         self._name_trimmed_lm_head()
+        self._record_component_compile_flags(component_flags)
 
 
 def _resolve_gptq_checkpoint(args: argparse.Namespace) -> Path | None:
@@ -1058,6 +1059,10 @@ def export_qwen_from_args(args: argparse.Namespace) -> None:
         None if args.weight_quantization == "none" else args.weight_quantization
     )
     if weight_quantization and not args.split_lm_head and not args.split_model:
+        logging.getLogger(__name__).warning(
+            "--weight-quantization %s requires --split-lm-head or --split-model; exporting unquantized weights",
+            weight_quantization,
+        )
         weight_quantization = None
 
     exporter = QwenModelExporter(
@@ -1071,7 +1076,6 @@ def export_qwen_from_args(args: argparse.Namespace) -> None:
         split_model=args.split_model,
         split_lm_head=args.split_lm_head,
         weight_quantization=weight_quantization,
-        gptq_checkpoint=None if args.view_graph_edits else _resolve_gptq_checkpoint(args),
     )
     from ...model_export.prefill import configure_batch_prefill
     configure_batch_prefill(exporter, args)
@@ -1079,6 +1083,9 @@ def export_qwen_from_args(args: argparse.Namespace) -> None:
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))
         return
+
+    if weight_quantization == "int4":
+        exporter._gptq_checkpoint = _resolve_gptq_checkpoint(args)
 
     # The generic ONNX cleanup serializes the whole model in memory. The Qwen
     # models have more than 2 GB of fp32 weights, so the cleanup cannot run.

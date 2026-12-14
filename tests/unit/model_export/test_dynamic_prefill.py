@@ -56,41 +56,22 @@ def test_decoder_flags_config_and_companion_scope(tmp_path, monkeypatch):
     flags = decoder_compile_flags(export, ["--torq-convert-dtypes"], "model")
     assert "--torq-batch-sizes=1,3,8" in flags
     assert "--iree-scheduling-optimize-bindings=false" in flags
-    assert not any(flag.startswith("--torq-max-nss-programs-size") for flag in flags)
-    for inherited in (["--torq-max-nss-programs-size=12582912"], ["--torq-max-nss-programs-size", "12582912"]):
+    nss_budget = "--torq-max-nss-programs-size=33554432"
+    assert nss_budget in flags
+    for inherited in (["--torq-max-nss-programs-size=1048576"], ["--torq-max-nss-programs-size", "1048576"]):
         assert decoder_compile_flags(export, [*inherited, "--torq-disable-slicing"], "model") == [
-            "--torq-disable-slicing", "--iree-scheduling-optimize-bindings=false", "--torq-batch-sizes=1,3,8"]
+            "--torq-disable-slicing", nss_budget, "--iree-scheduling-optimize-bindings=false", "--torq-batch-sizes=1,3,8"]
     user_flags = ["--torq-max-nss-programs-size=40000000"]
     assert decoder_compile_flags(export, user_flags, "model", user_flags=user_flags).count(user_flags[0]) == 1
     assert json.loads((tmp_path / "config.json").read_text()) == {"hidden_size": 8}
     assert decoder_compile_flags(export, ["--torq-convert-dtypes"], "lm_head") == ["--torq-convert-dtypes"]
-    for flags in (["--torq-batch-sizes=1,2"], ["--torq-batch-sizes", "1,2"], ["--iree-scheduling-optimize-bindings=true"]):
+    binding_flag = "--iree-scheduling-optimize-bindings"
+    for flags in (["--torq-batch-sizes=1,2"], ["--torq-batch-sizes", "1,2"], [f"{binding_flag}=true"], [f"{binding_flag}=1"]):
         with pytest.raises(ValueError):
             decoder_compile_flags(export, flags, "model")
-
-
-def test_decoder_flags_recorded_in_compile_flags_snapshot(tmp_path, monkeypatch):
-    """The snapshot a standalone recompile reads must carry the batch-prefill
-    flags, and a rerun with different sizes replaces them instead of piling up."""
-    monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
-    snapshot = tmp_path / "compile_flags.json"
-    snapshot.write_text(json.dumps({"flags": ["--a"]}) + "\n")
-    export = SimpleNamespace(_symbolic_prefill=True, _batch_prefill_sizes=(1, 3, 8),
-                             _export_paths={"model": tmp_path / "transformer.onnx"})
-    result = decoder_compile_flags(export, ["--a"], "model")
-    assert result == ["--a", "--iree-scheduling-optimize-bindings=false", "--torq-batch-sizes=1,3,8"]
-    assert json.loads(snapshot.read_text())["flags"] == result
-    # Rerun with new sizes: one batch-sizes entry, and non-batch flags survive.
-    export._batch_prefill_sizes = (1, 4)
-    decoder_compile_flags(export, ["--a"], "model")
-    recorded = json.loads(snapshot.read_text())["flags"]
-    assert recorded == ["--a", "--iree-scheduling-optimize-bindings=false", "--torq-batch-sizes=1,4"]
-    # A dir without a snapshot (no validated model flags) is left alone.
-    other = tmp_path / "empty"
-    other.mkdir()
-    export._export_paths = {"model": other / "transformer.onnx"}
-    decoder_compile_flags(export, ["--a"], "model")
-    assert not (other / "compile_flags.json").exists()
+    assert decoder_compile_flags(export, [f"{binding_flag}=0"], "model") == [
+        nss_budget, f"{binding_flag}=false", "--torq-batch-sizes=1,3,8",
+    ]
 
 
 def test_onnx_only_explicit_sizes_and_conflicts():

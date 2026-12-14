@@ -4,18 +4,17 @@
 """One symbolic decoder, specialized by the compiler for supported token counts."""
 
 import argparse
-import json
 import logging
 import subprocess
-from pathlib import Path
 
 import onnx
 from onnx import numpy_helper
 
-from ..utils.compile import COMPILE_FLAGS_FILE, _resolve_compiler
+from ..utils.compile import _resolve_compiler
 
 
 SEQUENCE_DIM = "sequence_length"
+_NSS_BUDGET_FLAG = "--torq-max-nss-programs-size"
 
 
 def parse_prefill_sizes(value):
@@ -126,46 +125,37 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
     check_batch_prefill_compiler(compiler_path)
     if any(flag.split("=", 1)[0] == "--torq-batch-sizes" for flag in flags):
         raise ValueError("set batch sizes through --batch-prefill-sizes, not --compile-flags")
-    if any(flag in ("--iree-scheduling-optimize-bindings", "--iree-scheduling-optimize-bindings=true") for flag in flags):
+    binding_flag = "--iree-scheduling-optimize-bindings"
+    binding_options = [flag for flag in flags if flag.split("=", 1)[0] == binding_flag]
+    if any(option not in (f"{binding_flag}=false", f"{binding_flag}=0") for option in binding_options):
         raise ValueError("symbolic decoder outputs require --iree-scheduling-optimize-bindings=false with this compiler")
-    if not any(flag.split("=", 1)[0] == "--torq-max-nss-programs-size" for flag in user_flags):
-        parser = argparse.ArgumentParser(add_help=False)
-        parser.add_argument("--torq-max-nss-programs-size")
+    target_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    target_parser.add_argument("--torq-hw", default="SL2610")
+    chip = target_parser.parse_known_args(flags)[0].torq_hw
+    if not any(flag.split("=", 1)[0] == _NSS_BUDGET_FLAG for flag in user_flags):
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        parser.add_argument(_NSS_BUDGET_FLAG)
         _, flags = parser.parse_known_args(flags)
-    flags = [*flags, "--iree-scheduling-optimize-bindings=false"]
+        if chip.upper() == "SL2610":
+            # The compiler's default budget can run out when a decoder
+            # contains several specializations of its dispatches.
+            flags.append(f"{_NSS_BUDGET_FLAG}={32 * 1024 * 1024}")
+    flags = [flag for flag in flags if flag.split("=", 1)[0] != binding_flag]
+    flags.append(f"{binding_flag}=false")
     if not exporter._batch_prefill_sizes:
         # Probe with the flags the decoder is finally compiled with.
         from .prefill_sizes import recommend
-        parser = argparse.ArgumentParser(add_help=False)
-        parser.add_argument("--torq-hw", default="SL2610")
-        chip = parser.parse_known_args(flags)[0].torq_hw
-        report = recommend(exporter._export_paths[component], context_length=exporter._max_gen_tokens,
+        model_path = exporter._export_paths[component]
+        logging.getLogger(__name__).info("Probing batch-prefill sizes for %s", model_path.name)
+        report = recommend(model_path, context_length=exporter._max_gen_tokens,
                            tool=_resolve_compiler(compiler_path), chip=chip, compiler_options=flags,
                            work_dir=exporter._models_dir / "prefill-probes")
         if report is None or not report.chosen:
             raise ValueError("size probing found no supported sizes; provide --batch-prefill-sizes explicitly")
         exporter._batch_prefill_sizes = canonical_sizes(report.chosen)
-    final = [*flags, "--torq-batch-sizes=" + ",".join(map(str, exporter._batch_prefill_sizes))]
-    record_batch_prefill_flags(exporter, final)
-    return final
-
-
-def record_batch_prefill_flags(exporter, flags):
-    """Record the final batch-prefill flags in each variant's compile_flags.json
-    snapshot, so a standalone recompile from the export dir keeps them. The
-    snapshot is a flat flag list shared by all components; --torq-batch-sizes is
-    a no-op for static ones. Replaces any earlier batch-prefill entry so a rerun
-    with different sizes cannot leave two --torq-batch-sizes flags."""
-    names = ("--torq-batch-sizes", "--iree-scheduling-optimize-bindings")
-    batch = list(dict.fromkeys(f for f in flags if f.split("=", 1)[0] in names))
-    for root in {Path(path).parent for path in exporter._export_paths.values()}:
-        path = root / COMPILE_FLAGS_FILE
-        if not path.is_file():
-            continue
-        config = json.loads(path.read_text())
-        recorded = [f for f in config.get("flags") or [] if f.split("=", 1)[0] not in names]
-        config["flags"] = [*recorded, *batch]
-        path.write_text(json.dumps(config, indent=2) + "\n")
+    sizes = ",".join(map(str, exporter._batch_prefill_sizes))
+    logging.getLogger(__name__).info("Compiling batch-prefill sizes %s", sizes)
+    return [*flags, f"--torq-batch-sizes={sizes}"]
 
 
 def _tensor_context_cache():

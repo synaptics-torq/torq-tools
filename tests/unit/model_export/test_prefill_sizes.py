@@ -147,6 +147,24 @@ def test_same_shape_different_quantization_is_not_deduplicated(tmp_path):
     assert projections[0].key != projections[1].key
 
 
+def test_projection_dedup_ignores_inferred_token_symbols(tmp_path):
+    import onnx
+    from onnx import helper as h, TensorProto as T
+    from torq.model_export import prefill_sizes as probe
+
+    path = _model(tmp_path)
+    model = onnx.load(path)
+    for layer in range(2):
+        x, y = f"x{layer}", f"y{layer}"
+        model.graph.input.append(h.make_tensor_value_info(x, T.FLOAT, [1, f"tokens{layer}", 8]))
+        model.graph.node.append(h.make_node("MatMul", [x, "weight"], [y]))
+        model.graph.output.append(h.make_tensor_value_info(y, T.FLOAT, [1, f"tokens{layer}", 16]))
+        model.graph.value_info.extend([model.graph.input[-1], model.graph.output[-1]])
+    onnx.save(model, path)
+    projection, = probe.extract_projections(path)
+    assert projection.occurrences == 3
+
+
 def test_probe_cache_tracks_actual_projection_contents(tmp_path, monkeypatch):
     import onnx
     from torq.model_export import prefill_sizes as probe

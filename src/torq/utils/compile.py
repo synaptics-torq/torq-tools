@@ -412,7 +412,7 @@ def main():
     file_flags: list[str] = []
     flags_file = model_file.parent / COMPILE_FLAGS_FILE
     if (data := read_compile_flags_file(flags_file)):
-        file_flags = list(data.get("flags") or [])
+        file_flags = list(data.get("components", {}).get(model_file.stem, data.get("flags") or []))
         if file_flags:
             logger.info(
                 "Loaded %d torq-compile flags from '%s' (append --compile-flags to override)",

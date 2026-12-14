@@ -660,6 +660,18 @@ class OnnxModelExporterBase(ABC):
         from .prefill import decoder_compile_flags
         return decoder_compile_flags(self, flags, component, compiler_path, user_flags)
 
+    def _record_component_compile_flags(self, component_flags: dict[str, list[str]]) -> None:
+        """Save the effective flags next to each ONNX file for standalone compilation."""
+        by_dir = {}
+        for component, flags in component_flags.items():
+            path = Path(self._export_paths[component])
+            by_dir.setdefault(path.parent, {})[path.stem] = flags
+        for root, components in by_dir.items():
+            path = root / COMPILE_FLAGS_FILE
+            data = read_compile_flags_file(path)
+            data.setdefault("components", {}).update(components)
+            path.write_text(json.dumps(data, indent=2) + "\n")
+
     def export_torq(
         self,
         torq_export_dir: str | os.PathLike | None = None,
@@ -719,3 +731,4 @@ class OnnxModelExporterBase(ABC):
         self._name_trimmed_lm_head(
             *{Path(p).parent for c, p in self._export_paths.items() if c not in skip}
         )
+        self._record_component_compile_flags(component_flags)

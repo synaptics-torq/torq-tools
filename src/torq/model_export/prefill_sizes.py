@@ -211,6 +211,17 @@ def _projections_onnx(model, data_dir, exclude_lm_head=False):
         # The chosen representative and its cache identity retain the real values.
         signature = onnx.ModelProto()
         signature.CopyFrom(sub)
+        # Each probe replaces the leading extents. ONNX shape inference may
+        # assign a different token symbol (or infer size 1) in each layer.
+        public_values = (*signature.graph.input, *signature.graph.output)
+        public_names = {value.name for value in public_values}
+        for index in reversed(range(len(signature.graph.value_info))):
+            if signature.graph.value_info[index].name in public_names:
+                del signature.graph.value_info[index]
+        for value in public_values:
+            for dim in value.type.tensor_type.shape.dim[:-1]:
+                if not dim.HasField("dim_value"):
+                    dim.dim_value = 1
         names = {}
         def rename(name):
             return names.setdefault(name, f'v{len(names)}') if name else ''
@@ -694,6 +705,7 @@ def recommend(
     if context_length is not None:
         cap = min(cap, context_length)
     report.cap = cap
+    logger.info("Probing %d representative projections up to %d tokens", len(projections), cap)
 
     probe_dir = work_dir / "prefill_probes"
     probe_dir.mkdir(parents=True, exist_ok=True)
