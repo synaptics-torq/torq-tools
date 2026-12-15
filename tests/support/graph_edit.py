@@ -234,3 +234,68 @@ def unrolled_concat_graph(v_len, axis=1, extra_front=0):
     concat = gs.Node("Concat", "cat", inputs=cat_inputs, outputs=[out], attrs={"axis": axis})
     nodes.append(concat)
     return graph(nodes=nodes, inputs=graph_inputs, outputs=[out]), concat, v
+
+
+def conv_integer_graph(
+    weight: np.ndarray,
+    in_hw: tuple[int, int],
+    *,
+    strides=(1, 1),
+    pads=(0, 0, 0, 0),
+    bias: np.ndarray | None = None,
+    producer: str | None = None,
+):
+    """DynamicQuantizeLinear -> ConvInteger -> Cast -> Mul(scale) [-> Add(bias)], the form onnxruntime's dynamic
+    quantization gives a Conv. ``producer="ConvTranspose"`` feeds it from a 1x1 ConvTranspose instead of the graph input.
+    Returns (graph, conv_node)."""
+    cout, cin, kh, kw = weight.shape
+    h, w = in_hw
+    oh = (h + pads[0] + pads[2] - kh) // strides[0] + 1
+    ow = (w + pads[1] + pads[3] - kw) // strides[1] + 1
+    x = gs.Variable("x", dtype=np.float32, shape=[1, cin, h, w])
+    nodes, src = [], x
+    if producer == "ConvTranspose":
+        src = gs.Variable("up", dtype=np.float32, shape=[1, cin, h, w])
+        eye = np.eye(cin, dtype=np.float32).reshape(cin, cin, 1, 1) * 0.5
+        nodes.append(gs.Node("ConvTranspose", "up", inputs=[x, gs.Constant("up_w", eye)], outputs=[src]))
+    q = gs.Variable("x_quantized", dtype=np.uint8, shape=[1, cin, h, w])
+    scale = gs.Variable("x_scale", dtype=np.float32, shape=[])
+    zp = gs.Variable("x_zero_point", dtype=np.uint8, shape=[])
+    nodes.append(gs.Node("DynamicQuantizeLinear", "quantize", inputs=[src], outputs=[q, scale, zp]))
+    acc = gs.Variable("acc", dtype=np.int32, shape=[1, cout, oh, ow])
+    conv = gs.Node(
+        "ConvInteger", "conv_quant",
+        inputs=[q, gs.Constant("w_quantized", weight), zp, gs.Constant("w_zero_point", np.array(0, dtype=np.int8))],
+        outputs=[acc],
+        attrs={"kernel_shape": [kh, kw], "strides": list(strides), "pads": list(pads), "dilations": [1, 1], "group": 1},
+    )
+    acc_f = gs.Variable("acc_float", dtype=np.float32, shape=[1, cout, oh, ow])
+    out_scale = gs.Variable("out_scale", dtype=np.float32, shape=[])
+    scaled = gs.Variable("scaled", dtype=np.float32, shape=[1, cout, oh, ow])
+    nodes += [
+        conv,
+        gs.Node("Cast", "cast", inputs=[acc], outputs=[acc_f], attrs={"to": onnx.TensorProto.FLOAT}),
+        gs.Node("Mul", "scales", inputs=[scale, gs.Constant("w_scale", np.array(0.02, dtype=np.float32))], outputs=[out_scale]),
+        gs.Node("Mul", "dequant", inputs=[acc_f, out_scale], outputs=[scaled]),
+    ]
+    out = scaled
+    if bias is not None:
+        out = gs.Variable("y", dtype=np.float32, shape=[1, cout, oh, ow])
+        nodes.append(gs.Node("Add", "bias", inputs=[scaled, gs.Constant("b", bias.reshape(1, cout, 1, 1))], outputs=[out]))
+    return graph(nodes=nodes, inputs=[x], outputs=[out], opset=14), conv
+
+
+def erf_gelu_graph(shape=(1, 4, 8)):
+    """``0.5 * x * (1 + erf(x / sqrt(2)))`` as the PyTorch ONNX exporter writes it. Returns (graph, erf_node)."""
+    shape = list(shape)
+    x = gs.Variable("x", dtype=np.float32, shape=shape)
+    v = {n: gs.Variable(n, dtype=np.float32, shape=shape) for n in ("scaled", "erf", "one_plus", "gated", "y")}
+    erf = gs.Node("Erf", "erf", inputs=[v["scaled"]], outputs=[v["erf"]])
+    nodes = [
+        gs.Node("Div", "div", inputs=[x, gs.Constant("sqrt2", np.array(np.sqrt(2.0), dtype=np.float32))], outputs=[v["scaled"]]),
+        erf,
+        gs.Node("Add", "add", inputs=[v["erf"], gs.Constant("one", np.array(1.0, dtype=np.float32))], outputs=[v["one_plus"]]),
+        gs.Node("Mul", "mul_x", inputs=[x, v["one_plus"]], outputs=[v["gated"]]),
+        gs.Node("Mul", "mul_half", inputs=[v["gated"], gs.Constant("half", np.array(0.5, dtype=np.float32))], outputs=[v["y"]]),
+    ]
+    return graph(nodes=nodes, inputs=[x], outputs=[v["y"]]), erf

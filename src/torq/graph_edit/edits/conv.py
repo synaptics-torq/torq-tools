@@ -669,3 +669,170 @@ class DecomposeStridedConv1D(OnnxGraphEdit):
             "Decomposed Conv1D '%s' (kernel=%d, stride=%d, in_ch=%d) into im2col + MatMul",
             node.name, k, s, c_in
         )
+
+
+@dataclass
+class ConvIntegerToMatMulInteger(OnnxGraphEdit):
+    """
+    Rewrite ``DynamicQuantizeLinear -> ConvInteger -> Cast -> Mul`` as a ``MatMulInteger`` over the gathered kernel taps.
+
+    Torq lowers a ``MatMulInteger`` whose activation zero point is a run-time value to NSS, but has no such lowering
+    for ``ConvInteger``. The rewrite is exact: the input is padded with 0.0 before it is quantized (0.0 always
+    quantizes to the zero point, and the padded tensor has the same min/max), the ``k*k`` taps are sliced from the
+    quantized tensor, and the integer products are the same as the convolution's::
+
+        x [1,C,H,W] -> Transpose NHWC -> Pad -> DynamicQuantizeLinear -> k*k strided Slices -> Concat(-1)
+          -> Reshape [1,Ho*Wo,k*k*C] -> MatMulInteger(W [k*k*C,O]) -> Cast -> Mul(scale)
+          -> Reshape [1,Ho,Wo,O] -> Transpose NCHW
+
+    A kernel == stride, unpadded convolution (a ViT patch embedding) is gathered with Reshape/Transpose before the
+    quantization instead of slices, and a 1x1 convolution needs no slices at all.
+
+    Args:
+        nchw_tap_producers: producer ops of ``x`` after which the taps are gathered in NCHW and the gathered columns
+            are transposed instead. torq-compile 2.3 cannot place a layout ``Transpose`` directly after a
+            ``ConvTranspose``.
+    """
+
+    nchw_tap_producers: tuple[str, ...] = ("ConvTranspose",)
+
+    def __post_init__(self):
+        self.requires_shape_inference = True
+        return super().__post_init__()
+
+    def _resolve(self, node: gs.Node):
+        if node.op != "ConvInteger" or len(node.inputs) < 3 or len(node.outputs) != 1:
+            return None
+        quantized, weight = node.inputs[0], node.inputs[1]
+        if not isinstance(weight, gs.Constant) or weight.values.ndim != 4:
+            return None
+        if len(quantized.inputs) != 1 or quantized.inputs[0].op != "DynamicQuantizeLinear":
+            return None
+        dql = quantized.inputs[0]
+        # The quantized tensor and its zero point must belong to this convolution alone.
+        if dql.outputs[0] is not quantized or len(quantized.outputs) != 1 or node.inputs[2] is not dql.outputs[2]:
+            return None
+        x_shape = _static_int_shape(dql.inputs[0])
+        if x_shape is None or len(x_shape) != 4 or x_shape[0] != 1 or x_shape[1] != weight.values.shape[1]:
+            return None
+        if node.attrs.get("group", 1) != 1 or node.attrs.get("auto_pad", "NOTSET") != "NOTSET":
+            return None
+        if any(d != 1 for d in node.attrs.get("dilations", [1, 1])):
+            return None
+        graph_outputs = {id(t) for t in self.graph.outputs}
+        acc = node.outputs[0]
+        if id(acc) in graph_outputs or len(acc.outputs) != 1 or acc.outputs[0].op != "Cast":
+            return None
+        cast = acc.outputs[0]
+        cast_out = cast.outputs[0]
+        if id(cast_out) in graph_outputs or len(cast_out.outputs) != 1 or cast_out.outputs[0].op != "Mul":
+            return None
+        return dql, x_shape, cast, cast_out.outputs[0]
+
+    def match(self, node: gs.Node) -> bool:
+        return self._resolve(node) is not None
+
+    def transform(self, node: gs.Node):
+        self._check_node_op(node, "ConvInteger")
+        resolved = self._resolve(node)
+        if resolved is None:
+            return
+        dql, (_, cin, height, width), cast, mul = resolved
+        x, quantized = dql.inputs[0], dql.outputs[0]
+        weight = node.inputs[1].values
+        cout, _, kh, kw = weight.shape
+        sh, sw = node.attrs.get("strides", [1, 1])
+        pt, pl, pb, pr = node.attrs.get("pads", [0, 0, 0, 0])
+        out_h = (height + pt + pb - kh) // sh + 1
+        out_w = (width + pl + pr - kw) // sw + 1
+        taps_k = kh * kw * cin
+        base = (node.name or "conv_integer").strip("/").replace("/", "_").replace(".", "_") + "_i2c"
+
+        def layer(op, name, inputs, shape, dtype, **attrs):
+            return self.graph.layer(
+                name=f"{base}_{name}", op=op, inputs=inputs, attrs=attrs,
+                outputs=[gs.Variable(f"{base}_{name}_out", dtype=dtype, shape=list(shape))],
+            )[0]
+
+        def i64(name, values):
+            return gs.Constant(f"{base}_{name}", np.asarray(values, dtype=np.int64))
+
+        if (kh, kw) == (sh, sw) and (pt, pl, pb, pr) == (0, 0, 0, 0) and kh * kw > 1:
+            # Non-overlapping patches: [1,C,Ho,kh,Wo,kw] -> [1,Ho,Wo,C,kh,kw] -> [1,Ho*Wo,C*kh*kw]
+            cur = layer("Reshape", "patch_split", [x, i64("patch_split_shape", [1, cin, out_h, kh, out_w, kw])],
+                        [1, cin, out_h, kh, out_w, kw], x.dtype)
+            cur = layer("Transpose", "patch_perm", [cur], [1, out_h, out_w, cin, kh, kw], x.dtype, perm=[0, 2, 4, 1, 3, 5])
+            cur = layer("Reshape", "cols", [cur, i64("cols_shape", [1, out_h * out_w, taps_k])],
+                        [1, out_h * out_w, taps_k], x.dtype)
+            dql.inputs[0] = cur
+            quantized.shape = [1, out_h * out_w, taps_k]
+            matmul_in = quantized
+            weight_2d = weight.reshape(cout, taps_k).T
+        else:
+            nchw = len(x.inputs) == 1 and x.inputs[0].op in self.nchw_tap_producers
+            cur = x
+            if not nchw:
+                cur = layer("Transpose", "nhwc", [x], [1, height, width, cin], x.dtype, perm=[0, 2, 3, 1])
+            h_axis, w_axis = (2, 3) if nchw else (1, 2)
+            if pt or pl or pb or pr:
+                pads = [0, 0, pt, pl, 0, 0, pb, pr] if nchw else [0, pt, pl, 0, 0, pb, pr, 0]
+                shape = list(cur.shape)
+                shape[h_axis] += pt + pb
+                shape[w_axis] += pl + pr
+                cur = layer("Pad", "pad", [cur, i64("pads", pads), gs.Constant(f"{base}_pad_value", np.zeros((), x.dtype))],
+                            shape, x.dtype, mode="constant")
+            multi_tap = (kh, kw, sh, sw) != (1, 1, 1, 1)
+            if not multi_tap:
+                cur = layer("Reshape", "cols", [cur, i64("cols_shape", [1, out_h * out_w, taps_k])],
+                            [1, out_h * out_w, taps_k], x.dtype)
+            dql.inputs[0] = cur
+            quantized.shape = list(cur.shape)
+            matmul_in = quantized
+            if multi_tap:
+                tap_shape = list(quantized.shape)
+                tap_shape[h_axis], tap_shape[w_axis] = out_h, out_w
+                taps = [
+                    layer("Slice", f"tap{i}{j}", [
+                        quantized,
+                        i64(f"tap{i}{j}_starts", [i, j]),
+                        i64(f"tap{i}{j}_ends", [i + sh * (out_h - 1) + 1, j + sw * (out_w - 1) + 1]),
+                        i64(f"tap{i}{j}_axes", [h_axis, w_axis]),
+                        i64(f"tap{i}{j}_steps", [sh, sw]),
+                    ], tap_shape, quantized.dtype)
+                    for i in range(kh) for j in range(kw)
+                ]
+                if nchw:
+                    cat = layer("Concat", "taps", taps, [1, taps_k, out_h, out_w], quantized.dtype, axis=1)
+                    flat = layer("Reshape", "taps_flat", [cat, i64("taps_flat_shape", [1, taps_k, out_h * out_w])],
+                                 [1, taps_k, out_h * out_w], quantized.dtype)
+                    matmul_in = layer("Transpose", "cols", [flat], [1, out_h * out_w, taps_k], quantized.dtype, perm=[0, 2, 1])
+                else:
+                    cat = layer("Concat", "taps", taps, [1, out_h, out_w, taps_k], quantized.dtype, axis=3)
+                    matmul_in = layer("Reshape", "cols", [cat, i64("cols_shape", [1, out_h * out_w, taps_k])],
+                                      [1, out_h * out_w, taps_k], quantized.dtype)
+            weight_2d = weight.transpose(2, 3, 1, 0).reshape(taps_k, cout)
+
+        # The MatMulInteger takes over the convolution's accumulator tensor, now [1,Ho*Wo,O].
+        acc = node.outputs[0]
+        node.outputs.clear()
+        acc.shape = [1, out_h * out_w, cout]
+        matmul_inputs = [matmul_in, gs.Constant(f"{base}_weight", np.ascontiguousarray(weight_2d)), node.inputs[2]]
+        if len(node.inputs) > 3:
+            matmul_inputs.append(node.inputs[3])
+        self.graph.nodes.append(gs.Node("MatMulInteger", f"{base}_matmul", inputs=matmul_inputs, outputs=[acc]))
+        cast.outputs[0].shape = [1, out_h * out_w, cout]
+
+        # Back to NCHW after the scale multiply.
+        scaled = mul.outputs[0]
+        consumers = list(scaled.outputs)
+        scaled.shape = [1, out_h * out_w, cout]
+        nhwc = layer("Reshape", "nhwc_out", [scaled, i64("nhwc_out_shape", [1, out_h, out_w, cout])],
+                     [1, out_h, out_w, cout], scaled.dtype)
+        result = layer("Transpose", "nchw_out", [nhwc], [1, cout, out_h, out_w], scaled.dtype, perm=[0, 3, 1, 2])
+        rewire_consumers(consumers, scaled, result)
+        for i, out in enumerate(self.graph.outputs):
+            if out is scaled:
+                self.graph.outputs[i] = result
+        self._logger.debug(
+            "ConvInteger %r (%dx%d, stride %dx%d) -> MatMulInteger over %d taps", node.name, kh, kw, sh, sw, kh * kw,
+        )

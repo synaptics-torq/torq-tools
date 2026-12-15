@@ -9,10 +9,12 @@ from support.graph_edit import (
     assert_model_outputs_close,
     clone_graph,
     conv_bn_graph,
+    conv_integer_graph,
     graph,
     only_node,
 )
 from torq.graph_edit.edits.conv import (
+    ConvIntegerToMatMulInteger,
     DecomposeStridedConv1D,
     FoldConvBatchNorm,
     WidenStridedDepthwiseConv,
@@ -64,3 +66,26 @@ def test_folded_conv_batchnorm_is_numerically_equivalent():
 
     feeds = {"x": np.random.default_rng(0).standard_normal((1, 3, 4, 4)).astype(np.float32)}
     assert_model_outputs_close(original, edited, feeds)
+
+
+@pytest.mark.parametrize(
+    "kernel, strides, pads, in_hw, producer",
+    [
+        ((3, 3), (1, 1), (1, 1, 1, 1), (6, 5), None),            # padded 3x3
+        ((3, 3), (2, 2), (1, 1, 1, 1), (9, 9), None),            # strided, odd input
+        ((1, 1), (1, 1), (0, 0, 0, 0), (4, 4), None),            # pointwise
+        ((2, 2), (2, 2), (0, 0, 0, 0), (8, 6), None),            # patch embedding
+        ((3, 3), (1, 1), (1, 1, 1, 1), (4, 4), "ConvTranspose"),  # taps gathered in NCHW
+    ],
+)
+def test_conv_integer_as_matmul_integer_is_bit_exact(kernel, strides, pads, in_hw, producer):
+    rng = np.random.default_rng(0)
+    weight = rng.integers(-127, 128, size=(4, 3, *kernel)).astype(np.int8)
+    bias = rng.standard_normal(4).astype(np.float32)
+    original, _ = conv_integer_graph(weight, in_hw, strides=strides, pads=pads, bias=bias, producer=producer)
+    edited = clone_graph(original)
+    ConvIntegerToMatMulInteger(edited, "integration").transform(only_node(edited, "ConvInteger"))
+
+    # signed input: the activation zero point is not 0 and the padding must quantize to it
+    feeds = {"x": rng.standard_normal((1, 3, *in_hw)).astype(np.float32) * 3.0 - 1.0}
+    assert_model_outputs_close(original, edited, feeds, rtol=0, atol=0)

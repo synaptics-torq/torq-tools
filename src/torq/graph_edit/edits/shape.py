@@ -910,3 +910,141 @@ class EliminateSingletonGatherUnsqueeze(OnnxGraphEdit):
             "removed singleton Gather->%s->Unsqueeze shim at %r shape=%s",
             unary.op, node.name, data_shape,
         )
+
+
+@dataclass
+class ReplaceScalarGatherWithSlice(OnnxGraphEdit):
+    """
+    Rewrite ``Gather(data, constant scalar index)`` as ``Slice`` + ``Reshape``.
+
+    A constant-index Gather (e.g. the q/k/v split of a ViT attention block, ``Gather(qkv, i, axis=0)``) lowers to an
+    index-driven copy that has no NSS kernel; a unit Slice followed by a Reshape does.
+    """
+
+    def __post_init__(self):
+        self.requires_shape_inference = True
+        return super().__post_init__()
+
+    def _resolve(self, node: gs.Node):
+        if node.op != "Gather" or len(node.inputs) != 2 or len(node.outputs) != 1:
+            return None
+        index = _const_array(node.inputs[1])
+        data_shape = _static_int_shape(node.inputs[0])
+        if index is None or index.ndim != 0 or data_shape is None:
+            return None
+        axis = int(node.attrs.get("axis", 0)) % len(data_shape)
+        return axis, int(index) % data_shape[axis], data_shape
+
+    def match(self, node: gs.Node) -> bool:
+        return self._resolve(node) is not None
+
+    def transform(self, node: gs.Node):
+        self._check_node_op(node, "Gather")
+        resolved = self._resolve(node)
+        if resolved is None:
+            return
+        axis, index, data_shape = resolved
+        data, out = node.inputs[0], node.outputs[0]
+        base = (node.name or "gather").strip("/").replace("/", "_").replace(".", "_")
+        slice_shape = list(data_shape)
+        slice_shape[axis] = 1
+        sliced = self.graph.layer(
+            name=f"{base}_slice",
+            op="Slice",
+            inputs=[
+                data,
+                gs.Constant(f"{base}_starts", np.array([index], dtype=np.int64)),
+                gs.Constant(f"{base}_ends", np.array([index + 1], dtype=np.int64)),
+                gs.Constant(f"{base}_axes", np.array([axis], dtype=np.int64)),
+            ],
+            outputs=[gs.Variable(f"{base}_slice_out", dtype=data.dtype, shape=slice_shape)],
+        )[0]
+        out_shape = data_shape[:axis] + data_shape[axis + 1:]
+        node.outputs.clear()
+        out.shape = out_shape
+        self.graph.nodes.append(gs.Node(
+            "Reshape",
+            f"{base}_reshape",
+            inputs=[sliced, gs.Constant(f"{base}_shape", np.array(out_shape, dtype=np.int64))],
+            outputs=[out],
+        ))
+
+
+@dataclass
+class ReplaceLinearResizeWithMatMul(OnnxGraphEdit):
+    """
+    Rewrite a bilinear ``Resize`` (``align_corners``, static NCHW shapes) as two constant ``MatMul`` nodes.
+
+    Bilinear interpolation is separable: ``out = A_h . X . A_w^T``, where ``A_h [Ho,H]`` and ``A_w [Wo,W]`` hold the
+    two interpolation weights of each output row/column. The index-driven Resize has no NSS kernel; MatMul does::
+
+        X [1,C,H,W] -> Reshape [1,C*H,W] -> MatMul(A_w^T) -> Reshape [1,C,H,Wo] -> Transpose [0,1,3,2]
+          -> Reshape [1,C*Wo,H] -> MatMul(A_h^T) -> Reshape [1,C,Wo,Ho] -> Transpose [0,1,3,2]
+    """
+
+    def __post_init__(self):
+        self.requires_shape_inference = True
+        return super().__post_init__()
+
+    @staticmethod
+    def interpolation_matrix(n_in: int, n_out: int) -> np.ndarray:
+        """``[n_out, n_in]`` align_corners linear interpolation weights."""
+        matrix = np.zeros((n_out, n_in), dtype=np.float64)
+        for j in range(n_out):
+            src = j * (n_in - 1) / (n_out - 1) if n_out > 1 else 0.0
+            lo = min(int(np.floor(src)), n_in - 1)
+            hi = min(lo + 1, n_in - 1)
+            matrix[j, lo] += 1.0 - (src - lo)
+            matrix[j, hi] += src - lo
+        return matrix.astype(np.float32)
+
+    def _resolve(self, node: gs.Node):
+        if node.op != "Resize" or len(node.outputs) != 1:
+            return None
+        if node.attrs.get("mode", "nearest") != "linear":
+            return None
+        if node.attrs.get("coordinate_transformation_mode", "half_pixel") != "align_corners":
+            return None
+        in_shape = _static_int_shape(node.inputs[0])
+        out_shape = _static_int_shape(node.outputs[0])
+        if in_shape is None or out_shape is None or len(in_shape) != 4 or len(out_shape) != 4:
+            return None
+        if in_shape[0] != 1 or in_shape[:2] != out_shape[:2]:
+            return None
+        return in_shape, out_shape
+
+    def match(self, node: gs.Node) -> bool:
+        return self._resolve(node) is not None
+
+    def transform(self, node: gs.Node):
+        self._check_node_op(node, "Resize")
+        resolved = self._resolve(node)
+        if resolved is None:
+            return
+        (_, channels, height, width), (_, _, out_h, out_w) = resolved
+        x, out = node.inputs[0], node.outputs[0]
+        base = (node.name or "resize").strip("/").replace("/", "_").replace(".", "_")
+
+        def layer(op, name, inputs, shape, **attrs):
+            return self.graph.layer(
+                name=f"{base}_{name}", op=op, inputs=inputs, attrs=attrs,
+                outputs=[gs.Variable(f"{base}_{name}_out", dtype=x.dtype, shape=list(shape))],
+            )[0]
+
+        def shape_const(name, values):
+            return gs.Constant(f"{base}_{name}", np.asarray(values, dtype=np.int64))
+
+        dtype = np.dtype(x.dtype) if x.dtype is not None else np.float32
+        a_w = gs.Constant(f"{base}_width_weights", self.interpolation_matrix(width, out_w).T.astype(dtype).copy())
+        a_h = gs.Constant(f"{base}_height_weights", self.interpolation_matrix(height, out_h).T.astype(dtype).copy())
+        cur = layer("Reshape", "rows", [x, shape_const("rows_shape", [1, channels * height, width])], [1, channels * height, width])
+        cur = layer("MatMul", "width", [cur, a_w], [1, channels * height, out_w])
+        cur = layer("Reshape", "width_nchw", [cur, shape_const("width_nchw_shape", [1, channels, height, out_w])],
+                    [1, channels, height, out_w])
+        cur = layer("Transpose", "swap", [cur], [1, channels, out_w, height], perm=[0, 1, 3, 2])
+        cur = layer("Reshape", "cols", [cur, shape_const("cols_shape", [1, channels * out_w, height])], [1, channels * out_w, height])
+        cur = layer("MatMul", "height", [cur, a_h], [1, channels * out_w, out_h])
+        cur = layer("Reshape", "height_nchw", [cur, shape_const("height_nchw_shape", [1, channels, out_w, out_h])],
+                    [1, channels, out_w, out_h])
+        node.outputs.clear()
+        self.graph.nodes.append(gs.Node("Transpose", f"{base}_swap_back", inputs=[cur], outputs=[out], attrs={"perm": [0, 1, 3, 2]}))

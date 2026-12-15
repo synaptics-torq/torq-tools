@@ -15,6 +15,8 @@ from torq.graph_edit.edits.shape import (
     EliminateRank0Gather,
     EliminateSingletonGatherUnsqueeze,
     EliminateTranspose,
+    ReplaceLinearResizeWithMatMul,
+    ReplaceScalarGatherWithSlice,
 )
 
 
@@ -227,3 +229,68 @@ def test_collapse_unrolled_concat_requires_proven_shapes():
         tensor.shape = None  # unproven identity must NOT collapse
 
     assert not CollapseUnrolledConcat(g, "unit", min_fanin=4).match(concat)
+
+
+def test_replace_scalar_gather_with_slice_and_reshape():
+    x = gs.Variable("x", dtype=np.float32, shape=[3, 1, 2, 4])
+    y = gs.Variable("y", dtype=np.float32, shape=[1, 2, 4])
+    gather = gs.Node("Gather", "gather", inputs=[x, gs.Constant("idx", np.array(1, dtype=np.int64))], outputs=[y], attrs={"axis": 0})
+    g = graph(nodes=[gather], inputs=[x], outputs=[y])
+
+    edit = ReplaceScalarGatherWithSlice(g, "unit")
+    assert edit.match(gather)
+    edit.transform(gather)
+
+    assert gather.outputs == []
+    sliced = next(node for node in g.nodes if node.op == "Slice")
+    assert [int(t.values[0]) for t in sliced.inputs[1:]] == [1, 2, 0]
+    assert y.inputs[0].op == "Reshape" and y.shape == [1, 2, 4]
+
+
+def test_replace_scalar_gather_with_slice_rejects_vector_and_dynamic_indices():
+    x = gs.Variable("x", dtype=np.float32, shape=[3, 4])
+    y = gs.Variable("y", dtype=np.float32, shape=[1, 4])
+    vector = gs.Node("Gather", "g", inputs=[x, gs.Constant("idx", np.array([1], dtype=np.int64))], outputs=[y])
+    assert not ReplaceScalarGatherWithSlice(graph(nodes=[vector], inputs=[x], outputs=[y]), "unit").match(vector)
+
+    idx = gs.Variable("idx", dtype=np.int64, shape=[])
+    dynamic = gs.Node("Gather", "g", inputs=[x, idx], outputs=[y])
+    assert not ReplaceScalarGatherWithSlice(graph(nodes=[dynamic], inputs=[x, idx], outputs=[y]), "unit").match(dynamic)
+
+
+def test_linear_resize_interpolation_matrix_rows_sum_to_one():
+    matrix = ReplaceLinearResizeWithMatMul.interpolation_matrix(5, 9)
+
+    assert matrix.shape == (9, 5)
+    np.testing.assert_allclose(matrix.sum(axis=1), 1.0, rtol=1e-6)
+    assert matrix[0, 0] == 1.0 and matrix[-1, -1] == 1.0            # align_corners: the corners map onto each other
+    np.testing.assert_allclose(matrix[1, :2], [0.5, 0.5])
+
+
+def _resize(mode="linear", ctm="align_corners"):
+    x = gs.Variable("x", dtype=np.float32, shape=[1, 2, 3, 4])
+    y = gs.Variable("y", dtype=np.float32, shape=[1, 2, 5, 7])
+    node = gs.Node(
+        "Resize", "resize",
+        inputs=[x, gs.Variable.empty(), gs.Variable.empty(), gs.Constant("sizes", np.array([1, 2, 5, 7], dtype=np.int64))],
+        outputs=[y], attrs={"mode": mode, "coordinate_transformation_mode": ctm},
+    )
+    return graph(nodes=[node], inputs=[x], outputs=[y]), node
+
+
+def test_replace_linear_resize_with_two_matmuls():
+    g, node = _resize()
+
+    edit = ReplaceLinearResizeWithMatMul(g, "unit")
+    assert edit.match(node)
+    edit.transform(node)
+
+    matmuls = [n for n in g.nodes if n.op == "MatMul"]
+    assert [m.inputs[1].values.shape for m in matmuls] == [(4, 7), (3, 5)]
+    assert g.outputs[0].inputs[0].op == "Transpose"
+
+
+def test_replace_linear_resize_with_matmul_rejects_other_modes():
+    for mode, ctm in (("nearest", "align_corners"), ("linear", "half_pixel"), ("cubic", "align_corners")):
+        g, node = _resize(mode, ctm)
+        assert not ReplaceLinearResizeWithMatMul(g, "unit").match(node)

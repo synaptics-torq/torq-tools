@@ -6,7 +6,7 @@ import onnx
 import onnx_graphsurgeon as gs
 import pytest
 
-from support.graph_edit import graph
+from support.graph_edit import erf_gelu_graph, graph
 from torq.graph_edit.edits.arithmetic import (
     DecomposeLayerNormalization,
     DequantizeProjectionsMatMul,
@@ -14,6 +14,7 @@ from torq.graph_edit.edits.arithmetic import (
     RemoveIsNaN,
     RemoveRedundantCasts,
     ReplaceConstantDivWithMul,
+    ReplaceErfGelu,
     ReplaceInt64FloatCast,
 )
 
@@ -155,3 +156,36 @@ def test_decompose_layer_normalization_replaces_node_with_arithmetic_ops():
 
     assert ln.outputs == []
     assert {"ReduceMean", "Sub", "Pow", "Sqrt", "Div", "Mul", "Add"}.issubset({node.op for node in g.nodes if node.outputs})
+
+
+def test_replace_erf_gelu_builds_the_sigmoid_form():
+    g, erf = erf_gelu_graph()
+
+    edit = ReplaceErfGelu(g, "unit")
+    assert edit.match(erf)
+    edit.transform(erf)
+    g.cleanup().toposort()
+
+    ops = [node.op for node in g.nodes]
+    assert "Erf" not in ops and "Div" not in ops
+    assert ops.count("Sigmoid") == 1 and ops.count("Mul") == 4 and ops.count("Add") == 1
+    assert g.outputs[0].name == "y"
+
+
+def test_replace_erf_gelu_plain_sigmoid_variant_is_three_nodes():
+    g, erf = erf_gelu_graph()
+
+    ReplaceErfGelu(g, "unit", approximation="sigmoid").transform(erf)
+    g.cleanup().toposort()
+
+    assert [node.op for node in g.nodes] == ["Mul", "Sigmoid", "Mul"]
+
+
+def test_replace_erf_gelu_rejects_a_bare_erf_and_unknown_approximations():
+    x = gs.Variable("x", dtype=np.float32, shape=[1, 4])
+    y = gs.Variable("y", dtype=np.float32, shape=[1, 4])
+    erf = gs.Node("Erf", "erf", inputs=[x], outputs=[y])
+    assert not ReplaceErfGelu(graph(nodes=[erf], inputs=[x], outputs=[y]), "unit").match(erf)
+
+    with pytest.raises(ValueError):
+        ReplaceErfGelu(graph(nodes=[erf], inputs=[x], outputs=[y]), "unit", approximation="relu")
