@@ -41,6 +41,10 @@ class LiquidOnnxGraphEditor(DecoderGraphEditor):
         ]
         to_fix.extend(dims or [])
         self.fix_io_dims(to_fix)
+        # The standalone LM head inherits metadata from internal decoder tensors.
+        for tensor in self._graph.tensors().values():
+            if isinstance(tensor, gs.Variable) and tensor.shape and batch_dim in tensor.shape:
+                tensor.shape = [1 if dim == batch_dim else dim for dim in tensor.shape]
 
     def fold_num_logits_to_keep(self, value: int = 1):
         """Replace the `num_logits_to_keep` scalar graph input with a constant.

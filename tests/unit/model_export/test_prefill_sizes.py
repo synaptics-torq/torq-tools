@@ -147,6 +147,50 @@ def test_same_shape_different_quantization_is_not_deduplicated(tmp_path):
     assert projections[0].key != projections[1].key
 
 
+def test_probe_keeps_dynamic_int8_projection_and_resizes_its_intermediates(tmp_path):
+    from iree.compiler import ir
+    import onnx
+    from onnx import helper as h, TensorProto as T
+    from torq.model_export import prefill_sizes as probe
+
+    nodes = [
+        h.make_node('DynamicQuantizeLinear', ['x'], ['qx', 'xs', 'xz']),
+        h.make_node('MatMulInteger', ['qx', 'w', 'xz', 'wz'], ['i32']),
+        h.make_node('Cast', ['i32'], ['f32'], to=T.FLOAT),
+        h.make_node('Mul', ['xs', 'ws'], ['scale']),
+        h.make_node('Mul', ['scale', 'f32'], ['logits']),
+    ]
+    weights = [
+        h.make_tensor('w', T.INT8, [8, 16], list(range(-64, 64))),
+        h.make_tensor('wz', T.INT8, [16], [0] * 16),
+        h.make_tensor('ws', T.FLOAT, [16], [0.25] * 16),
+    ]
+    graph = h.make_graph(nodes, 'main',
+        [h.make_tensor_value_info('x', T.FLOAT, [1, 'sequence_length', 8])],
+        [h.make_tensor_value_info('logits', T.FLOAT, [1, 'sequence_length', 16])], weights)
+    path = tmp_path / 'dynamic_int8.onnx'
+    onnx.save(h.make_model(graph, opset_imports=[h.make_opsetid('', 21)]), path)
+
+    projection, = probe.extract_projections(path)
+    assert (projection.k, projection.n, projection.weight_bytes) == (8, 16, 208)
+    assert probe.extract_projections(path, exclude_lm_head=True) == []
+    imported = tmp_path / 'dynamic_int8.mlirbc'
+    projection.write(imported, 1)
+    reloaded, = probe.extract_projections(imported)
+    assert reloaded.weight_bytes == projection.weight_bytes
+
+    reloaded.write(imported, 7)
+    with ir.Context():
+        module = ir.Module.parse(imported.read_bytes())
+        function = next(iter(module.body.operations))
+        ops = {probe._onnx_op(op): op for op in function.regions[0].blocks[0].operations}
+        qtypes = [str(result.type) for result in ops['DynamicQuantizeLinear'].results]
+        assert qtypes == ['!torch.vtensor<[1,7,8],ui8>', '!torch.vtensor<[],f32>', '!torch.vtensor<[],ui8>']
+        assert str(ops['MatMulInteger'].results[0].type) == '!torch.vtensor<[1,7,16],si32>'
+        assert str(ops['Cast'].results[0].type) == '!torch.vtensor<[1,7,16],f32>'
+        assert str(ops['Mul'].results[0].type) == '!torch.vtensor<[1,7,16],f32>'
+
+
 def test_projection_dedup_ignores_inferred_token_symbols(tmp_path):
     import onnx
     from onnx import helper as h, TensorProto as T

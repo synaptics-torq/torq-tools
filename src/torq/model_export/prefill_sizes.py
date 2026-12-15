@@ -52,7 +52,7 @@ MAX_PROBE_JOBS = max(1, min(16, os.cpu_count() or 16))  # the probes are torq-co
 
 # Bumped when the probe template or the parse changes: stale work-dir caches
 # must not serve results produced by different probe behavior.
-PROBE_CACHE_VERSION = 4
+PROBE_CACHE_VERSION = 5
 
 
 class ProbeError(RuntimeError):
@@ -126,6 +126,15 @@ class _Projection:
             out = _batch_type(ret.operands[0].type, m)
             block.arguments[0].set_type(inp)
             ret.operands[0].set_type(out)
+            # ORT's dynamic INT8 projection has token-shaped intermediates.
+            # The quantizer's scale and zero-point results remain scalars.
+            token_values = {block.arguments[0]}
+            for op in list(block.operations)[:-1]:
+                if (_onnx_op(op) in ('DynamicQuantizeLinear', 'MatMulInteger', 'Cast')
+                        and op.operands[0] in token_values):
+                    value = op.results[0]
+                    value.set_type(_batch_type(value.type, m))
+                    token_values.add(value)
             func.attributes['function_type'] = ir.TypeAttr.get(ir.FunctionType.get([inp], [out]))
             module.operation.verify()
             with path.open('wb') as stream:
@@ -154,6 +163,38 @@ def onnx_load(path: Path):
             if dim.dim_param == "sequence_length":
                 dim.dim_value = 1
     return model
+
+
+def _onnx_op(op):
+    from iree.compiler import ir
+
+    if op is not None and op.operation.name == 'torch.operator':
+        name = ir.StringAttr(op.attributes['name']).value
+        if name.startswith('onnx.'):
+            return name[5:]
+    return None
+
+
+def _dynamic_projection(op, kind, inputs, outputs, producer, users):
+    """Find the float input and rescaled output of an ORT dynamic INT8 MatMul."""
+    args = inputs(op)
+    quantizer = producer(args[0])
+    if kind(quantizer) != 'DynamicQuantizeLinear':
+        return None  # a projection with pre-quantized activations
+    quantized, scale, zero = outputs(quantizer)
+    if len(args) < 3 or args[0] != quantized or args[2] != zero:
+        raise ProbeError('dynamic INT8 projection has an unsupported activation zero point')
+    for cast in users(outputs(op)[0]):
+        if kind(cast) != 'Cast':
+            continue
+        for rescale in users(outputs(cast)[0]):
+            if kind(rescale) != 'Mul':
+                continue
+            scales = next((v for v in inputs(rescale) if v != outputs(cast)[0]), None)
+            scale_mul = producer(scales)
+            if kind(scale_mul) == 'Mul' and scale in inputs(scale_mul):
+                return inputs(quantizer)[0], outputs(rescale)[0]
+    raise ProbeError('dynamic INT8 projection has no supported output rescale')
 
 
 def extract_projections(model_path, model=None, exclude_lm_head=False) -> List[_Projection]:
@@ -195,16 +236,32 @@ def _projections_onnx(model, data_dir, exclude_lm_head=False):
 
     projections = []
     seen = {}
+    consumers = {}
+    for node in model.graph.node:
+        for value in node.input:
+            consumers.setdefault(value, []).append(node)
     for node in model.graph.node:
         if exclude_lm_head and 'logits' in node.output:
-            continue  # Native families compile the language model head separately.
-        if node.op_type not in ('MatMul', 'Gemm') or not is_constant(node.input[1]):
+            continue
+        if node.op_type not in ('MatMul', 'Gemm', 'MatMulInteger') or not is_constant(node.input[1]):
             continue  # attention matmuls do not have constant weights
-        if not all(is_constant(i) for i in node.input[2:]):
+        activation, output = node.input[0], node.output[0]
+        if node.op_type == 'MatMulInteger':
+            boundary = _dynamic_projection(
+                node, lambda op: op.op_type if op is not None else None,
+                lambda op: op.input, lambda op: op.output, producers.get,
+                lambda value: consumers.get(value, ()),
+            )
+            if boundary is None:
+                continue
+            activation, output = boundary
+        elif not all(is_constant(i) for i in node.input[2:]):
             raise ProbeError(f'projection has a runtime bias: {node.name}')
+        if exclude_lm_head and output == 'logits':
+            continue  # Native families compile the language model head separately.
         if node.op_type == 'Gemm' and any(a.name == 'transA' and a.i for a in node.attribute):
             raise ProbeError('transposed Gemm activations are unsupported; choose explicit sizes')
-        sub = extractor.extract_model([node.input[0]], [node.output[0]])
+        sub = extractor.extract_model([activation], [output])
         sub.graph.name = 'main'
         onnx.load_external_data_for_model(sub, str(data_dir))
         # Normalize names and large nonsplat payloads for structural deduplication.
@@ -266,20 +323,27 @@ def _projections_mlir(module):
 
     projections = []
     seen = {}
+
+    def owner(value):
+        if value is None or isinstance(value.owner, ir.Block):
+            return None
+        return value.owner
+
     for source in module.body.operations:
         if source.operation.name != 'func.func' or not source.regions[0].blocks:
             continue
         for op in source.regions[0].blocks[0].operations:
-            if op.operation.name != 'torch.operator' or str(op.attributes['name']) not in ('"onnx.MatMul"', '"onnx.Gemm"'):
+            kind = _onnx_op(op)
+            if kind not in ('MatMul', 'Gemm', 'MatMulInteger'):
                 continue
             chain = []
             visited = set()
             def visit(value):
                 if value in visited:
                     return True
-                producer = value.owner
+                producer = owner(value)
                 # Older MLIR bindings expose operands as generic Value objects.
-                if isinstance(producer, ir.Block):
+                if producer is None:
                     return False
                 producer = producer.operation
                 if producer.regions or producer.name == 'util.global.load':
@@ -291,8 +355,22 @@ def _projections_mlir(module):
                 return True
             if not visit(op.operands[1]):
                 continue
-            if not all(visit(v) for v in list(op.operands)[2:]):
+            activation, output = op.operands[0], op.results[0]
+            if kind == 'MatMulInteger':
+                boundary = _dynamic_projection(
+                    op, _onnx_op, lambda op: op.operands, lambda op: op.results, owner,
+                    lambda value: (use.owner for use in value.uses),
+                )
+                if boundary is None:
+                    continue
+                activation, output = boundary
+                visited.add(activation)
+                if not visit(output):
+                    raise ProbeError('integer projection has additional runtime operands')
+            elif not all(visit(v) for v in list(op.operands)[2:]):
                 raise ProbeError('projection has a runtime bias; choose explicit sizes')
+            else:
+                chain.append(op.operation)
             if 'torch.onnx.transA' in op.attributes and ir.IntegerAttr(op.attributes['torch.onnx.transA']).value:
                 raise ProbeError('transposed Gemm activations are unsupported; choose explicit sizes')
             weight = re.fullmatch(r'!torch.vtensor<\[([^]]+)\],([^>]+)>', str(op.operands[1].type))
@@ -301,7 +379,7 @@ def _projections_mlir(module):
             dims = [int(d) for d in weight[1].split(',')]
             # LFM's depthwise-convolution rewrite is [C,1,K] @ [C,K,1].
             # C indexes independent kernels, not tokens sharing a projection.
-            if (str(op.attributes['name']) == '"onnx.MatMul"' and len(dims) == 3
+            if (kind == 'MatMul' and len(dims) == 3
                     and dims[0] > 1 and dims[1] > 0 and dims[2] == 1
                     and re.fullmatch(rf'!torch.vtensor<\[{dims[0]},1,{dims[1]}\],[^>]+>',
                                      str(op.operands[0].type))):
@@ -315,9 +393,9 @@ def _projections_mlir(module):
             if 'torch.onnx.transB' in op.attributes and ir.IntegerAttr(op.attributes['torch.onnx.transB']).value:
                 k, n = n, k
             # Ignore SSA/resource names when deduplicating imported MLIR too.
-            numbers = {op.operands[0]: 0}
+            numbers = {activation: 0}
             structure = []
-            for producer in [*chain, op.operation]:
+            for producer in chain:
                 for v in producer.results:
                     numbers[v] = len(numbers)
                 structure.append((producer.name, tuple(numbers[v] for v in producer.operands),
@@ -333,18 +411,18 @@ def _projections_mlir(module):
             result = ir.Module.create()
             attrs = {a: source.attributes[a] for a in source.attributes if a.startswith('torch.onnx_meta.')}
             with ir.InsertionPoint(result.body):
-                function = func.FuncOp('main', ([op.operands[0].type], [op.results[0].type]))
+                function = func.FuncOp('main', ([activation.type], [output.type]))
                 for name, attr in attrs.items():
                     function.attributes[name] = attr
             block = function.add_entry_block()
-            values = {op.operands[0]: block.arguments[0]}
+            values = {activation: block.arguments[0]}
             with ir.InsertionPoint(block):
-                for producer in [*chain, op.operation]:
+                for producer in chain:
                     clone = producer.clone()
                     for index, operand in enumerate(producer.operands):
                         clone.operands[index] = values[operand]
                     values.update(zip(producer.results, clone.results))
-                func.ReturnOp([values[op.results[0]]])
+                func.ReturnOp([values[output]])
             result.operation.verify()
             stream = io.BytesIO()
             result.operation.write_bytecode(stream)

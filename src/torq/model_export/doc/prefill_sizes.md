@@ -71,6 +71,8 @@ Extract representative constant-backed MatMul/Gemm projections, including their 
 
 Compile each isolated projection at batch size B with the selected compiler flags, preserving its activation dtype and constant producers. Use the actual exported weight format: an FP32 source cannot predict an INT4 export. INT4 matmuls may receive BF16 operands while the compiler fuses dequantization and streams packed INT4 weights; a synthetic INT4 constant alone would not represent that chain.
 
+For ONNX Runtime dynamic INT8 exports, the probe extracts each constant-backed `MatMulInteger` together with its `DynamicQuantizeLinear` activation producer and output rescale. The isolated graph uses the original INT8 weights, zero points and scales. Each probe resizes the token axis on the activation, the intermediate tensors and the floating-point result.
+
 Each probe first checks its cache:
 
 ```mermaid
