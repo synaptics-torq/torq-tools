@@ -2,7 +2,7 @@
 
 Common setup, flags and artifact conventions for `torq-export-model`. Exporters expose different subsets of these options; run `torq-export-model <model> --help` for the supported flags and defaults.
 
-Model recipes: [Qwen](qwen/README.md), [Gemma 3 / FunctionGemma](gemma3/README.md), [LFM2.5](liquid/README.md), and [LFM2-VL](liquid/README_VL.md).
+Model recipes: [Qwen](qwen/README.md), [Gemma 3 / FunctionGemma](gemma3/README.md), [LFM2.5](liquid/README.md), [LFM2-VL](liquid/README_VL.md), and [Depth Anything V2](depth_anything/README.md).
 
 ## Setup and pipeline
 

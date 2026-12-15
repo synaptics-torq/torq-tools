@@ -20,6 +20,7 @@ import importlib
 from typing import Any
 
 __all__ = [
+    "depth_anything",
     "gemma3",
     "moonshine",
     "smollm2",

@@ -6,13 +6,14 @@ import onnx
 import onnx_graphsurgeon as gs
 import pytest
 
-from support.graph_edit import assert_model_outputs_close, clone_graph, graph
+from support.graph_edit import assert_model_outputs_close, clone_graph, erf_gelu_graph, graph, only_node, run_model
 from torq.graph_edit.edits.arithmetic import (
     DecomposeLayerNormalization,
     DequantizeProjectionsMatMul,
     FoldScalarMatMul,
     RemoveRedundantCasts,
     ReplaceConstantDivWithMul,
+    ReplaceErfGelu,
     ReplaceInt64FloatCast,
 )
 from torq.utils.ort import make_cpu_session
@@ -125,3 +126,15 @@ def test_decompose_layer_normalization_is_numerically_equivalent():
     expected = make_cpu_session(expected_model.SerializeToString()).run(None, feeds)
     actual = make_cpu_session(edited_model.SerializeToString()).run(None, feeds)
     np.testing.assert_allclose(actual[0], expected[0], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("approximation, max_error", [("tanh", 1e-3), ("sigmoid", 2.5e-2)])
+def test_erf_gelu_replacement_stays_within_its_approximation_error(approximation, max_error):
+    original, _ = erf_gelu_graph(shape=(1, 1, 2001))
+    edited = clone_graph(original)
+    ReplaceErfGelu(edited, "integration", approximation=approximation).transform(only_node(edited, "Erf"))
+
+    feeds = {"x": np.linspace(-8.0, 8.0, 2001, dtype=np.float32).reshape(1, 1, 2001)}
+    expected = run_model(original, feeds)["y"]
+    actual = run_model(edited, feeds)["y"]
+    assert np.abs(actual - expected).max() < max_error

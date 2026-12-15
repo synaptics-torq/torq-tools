@@ -8,10 +8,11 @@ from .arithmetic import (
     RemoveIsNaN,
     RemoveRedundantCasts,
     ReplaceConstantDivWithMul,
+    ReplaceErfGelu,
     ReplaceInt64FloatCast,
 )
 from .artifacts import ComputeDequantizedLUT, ExtractConstantLUT, MaterializeTiedLMHead, SplitLMHead, TakeLastToken, TrimLMHeadVocab
-from .conv import DecomposeStridedConv1D, FoldConvBatchNorm, WidenStridedDepthwiseConv
+from .conv import ConvIntegerToMatMulInteger, DecomposeStridedConv1D, FoldConvBatchNorm, WidenStridedDepthwiseConv
 from .mixins import CommonGraphEditsMixin, DecoderGraphEditor
 from .padding import AbsorbPadding, ReplacePadWithConcat, RewriteNegativePads
 from .rnn import DecomposeBidirectionalRnn
@@ -24,6 +25,8 @@ from .shape import (
     EliminateRank0Gather,
     EliminateSingletonGatherUnsqueeze,
     EliminateTranspose,
+    ReplaceLinearResizeWithMatMul,
+    ReplaceScalarGatherWithSlice,
     SplitRotarySlices,
 )
 from .transformer import (
@@ -84,6 +87,10 @@ __all__ = [
     "WidenStridedDepthwiseConv",
     "DecomposeStridedConv1D",
     "FoldConvBatchNorm",
+    "ConvIntegerToMatMulInteger",
+    "ReplaceScalarGatherWithSlice",
+    "ReplaceLinearResizeWithMatMul",
+    "ReplaceErfGelu",
     "DecomposeBidirectionalRnn",
     "CombineKVCacheMixin",
     "CommonGraphEditsMixin",

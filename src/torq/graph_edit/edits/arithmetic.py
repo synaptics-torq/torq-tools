@@ -511,3 +511,101 @@ class ReplaceInt64FloatCast(OnnxGraphEdit):
         node.outputs.clear()
 
         self._logger.debug("Replaced int -> %s Cast node '%s' with look-up table", cast_dtype_str, node.name)
+
+
+@dataclass
+class ReplaceErfGelu(OnnxGraphEdit):
+    """
+    Replace the erf form of GELU, ``0.5 * x * (1 + erf(x / sqrt(2)))``, with a Sigmoid form.
+
+    ``Erf`` costs about four Sigmoid/Tanh passes on NSS, and GELU runs on the widest tensor of every transformer
+    block.
+
+    Args:
+        approximation:
+            ``"tanh"`` (default): ``x * sigmoid(x * (c1 + c3 * x^2))`` with ``c1 = 2 * sqrt(2 / pi)`` and
+            ``c3 = c1 * 0.044715``. This is the standard tanh approximation
+            ``0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))`` written with one Sigmoid; its maximum
+            absolute error is about 5e-4.
+            ``"sigmoid"``: ``x * sigmoid(1.702 * x)``; cheaper, maximum absolute error about 2e-2.
+    """
+
+    approximation: str = "tanh"
+
+    def __post_init__(self):
+        if self.approximation not in ("tanh", "sigmoid"):
+            raise ValueError(f"Unknown GELU approximation '{self.approximation}', expected 'tanh' or 'sigmoid'")
+        return super().__post_init__()
+
+    @staticmethod
+    def _scalar(t) -> float | None:
+        if not isinstance(t, gs.Constant) or t.values.size != 1:
+            return None
+        return float(t.values.reshape(-1)[0])
+
+    def _resolve(self, node: gs.Node):
+        if node.op != "Erf" or len(node.inputs[0].inputs) != 1:
+            return None
+        scale = node.inputs[0].inputs[0]
+        if len(node.inputs[0].outputs) != 1:
+            return None
+        if scale.op == "Div":
+            divisor = self._scalar(scale.inputs[1])
+            if divisor is None or abs(divisor - np.sqrt(2.0)) > 1e-4:
+                return None
+        elif scale.op == "Mul":
+            factors = [self._scalar(t) for t in scale.inputs]
+            if not any(f is not None and abs(f - np.sqrt(0.5)) < 1e-4 for f in factors):
+                return None
+        else:
+            return None
+        x = next(t for t in scale.inputs if self._scalar(t) is None) if scale.op == "Mul" else scale.inputs[0]
+        chain = []
+        cur = node.outputs[0]
+        for op in ("Add", "Mul", "Mul"):
+            if len(cur.outputs) != 1 or cur.outputs[0].op != op:
+                return None
+            chain.append(cur.outputs[0])
+            cur = cur.outputs[0].outputs[0]
+        add, mul_a, mul_b = chain
+        if not any(self._scalar(t) == 1.0 for t in add.inputs):
+            return None
+        # x and the 0.5 factor multiply (1 + erf) in either order
+        others = [t for m in (mul_a, mul_b) for t in m.inputs if t is not add.outputs[0] and t is not mul_a.outputs[0]]
+        if len(others) != 2 or not any(t is x for t in others) or not any(self._scalar(t) == 0.5 for t in others):
+            return None
+        return x, mul_b
+
+    def match(self, node: gs.Node) -> bool:
+        return self._resolve(node) is not None
+
+    def transform(self, node: gs.Node):
+        self._check_node_op(node, "Erf")
+        resolved = self._resolve(node)
+        if resolved is None:
+            return
+        x, last = resolved
+        out = last.outputs[0]
+        base = (node.name or "erf").strip("/").replace("/", "_").replace(".", "_") + "_gelu"
+        dtype = np.dtype(x.dtype) if x.dtype is not None else np.dtype(np.float32)
+
+        def layer(op, name, inputs):
+            return self.graph.layer(
+                name=f"{base}_{name}", op=op, inputs=inputs,
+                outputs=[gs.Variable(f"{base}_{name}_out", dtype=x.dtype, shape=x.shape)],
+            )[0]
+
+        def const(name, value):
+            return gs.Constant(f"{base}_{name}", np.array(value, dtype=dtype))
+
+        if self.approximation == "sigmoid":
+            arg = layer("Mul", "arg", [x, const("k", 1.702)])
+        else:
+            c1 = 2.0 * np.sqrt(2.0 / np.pi)
+            square = layer("Mul", "square", [x, x])
+            cubic = layer("Mul", "cubic", [square, const("c3", c1 * 0.044715)])
+            poly = layer("Add", "poly", [cubic, const("c1", c1)])
+            arg = layer("Mul", "arg", [poly, x])
+        gate = layer("Sigmoid", "gate", [arg])
+        last.outputs.clear()
+        self.graph.nodes.append(gs.Node("Mul", f"{base}_out", inputs=[x, gate], outputs=[out]))
