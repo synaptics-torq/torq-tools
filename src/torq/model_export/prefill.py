@@ -19,10 +19,7 @@ _NSS_BUDGET_FLAG = "--torq-max-nss-programs-size"
 
 def parse_prefill_sizes(value):
     try:
-        sizes = canonical_sizes(int(s) for s in value.split(","))
-        if sizes == (1,):
-            raise ValueError("batch sizes need a prefill size above 1; use --no-batch-prefill for decode only")
-        return sizes
+        return canonical_sizes(int(s) for s in value.split(","))
     except (ValueError, TypeError) as error:
         raise argparse.ArgumentTypeError(str(error)) from error
 
@@ -31,6 +28,8 @@ def canonical_sizes(sizes):
     sizes = tuple(sizes)
     if not sizes or any(type(s) is not int or s < 1 for s in sizes) or len(set(sizes)) != len(sizes):
         raise ValueError("batch sizes must be distinct positive integers")
+    if sizes == (1,):
+        raise ValueError("batch sizes need a prefill size above 1; use --no-batch-prefill for decode only")
     return tuple(sorted({1, *sizes}))
 
 

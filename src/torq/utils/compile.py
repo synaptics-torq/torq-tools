@@ -68,7 +68,7 @@ def get_iree_version(compiler: str | None = None) -> str | None:
     out = None
     try:
         out = subprocess.check_output([compiler, "--version"], text=True)
-    except FileNotFoundError:
+    except (OSError, subprocess.CalledProcessError):
         pass
     if out is not None:
         m = re.search(r"IREE compiler version ([\w.\-+]+)", out)

@@ -85,10 +85,12 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             onnx_dir = self._models_dir / "source" / self._model_dtype
             onnx_dir.mkdir(parents=True, exist_ok=True)
             optimum_export_onnx(
-                onnx_dir, self._hf_repo, self._model_dtype, ["model.onnx"]
+                onnx_dir, self._hf_repo, self._model_dtype, ["model.onnx"], task="text-generation-with-past"
             )
         suffix = "static" if self._static_models else "dynamic"
         root = self._models_dir / "export"
+        if self._split_lm_head:
+            root /= "split_lm_head"
         export_dir = root / self._model_dtype / suffix
         quantize_dir = root / "quantized" / suffix
         # Compiled artifacts live in the variant that is actually compiled

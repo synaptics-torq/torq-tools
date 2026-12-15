@@ -92,8 +92,8 @@ def test_source_tree_model_flag_files_are_complete():
         path = models_dir / model / COMPILE_FLAGS_FILE
         assert path.is_file(), f"missing validated flags for {model}"
         data = json.loads(path.read_text())
-        for version, entry in data.items():
-            assert entry.get("common"), f"{model} {version}: empty common flags"
+        for compiler_version, entry in data.items():
+            assert entry.get("common"), f"{model} {compiler_version}: empty common flags"
         # The float-only moonshine_streaming exporter inlines the workaround
         # into common (it never compiles a dynamic_quantize variant); the
         # other models carry it as a dynamic_quantize group.
@@ -113,14 +113,14 @@ def test_source_tree_model_flag_files_are_complete():
     llm = json.loads((models_dir / "gemma3" / COMPILE_FLAGS_FILE).read_text())
     for model in ("moonshine", "moonshine_streaming"):
         data = json.loads((models_dir / model / COMPILE_FLAGS_FILE).read_text())
-        for version, entry in llm.items():
+        for compiler_version, entry in llm.items():
             entry = {
                 group: [f for f in flags if f != STREAM_SCHEDULE_FLAG]
                 for group, flags in entry.items()
             }
             inlined = {"common": entry["common"] + entry.get("dynamic_quantize", [])}
-            assert data.get(version) in (entry, inlined), (
-                f"{model}: {version} flags drifted from the LLM set"
+            assert data.get(compiler_version) in (entry, inlined), (
+                f"{model}: {compiler_version} flags drifted from the LLM set"
             )
 
 
@@ -217,6 +217,8 @@ def test_get_iree_version_falls_back_to_pip_package(monkeypatch, tmp_path):
     monkeypatch.setattr(tc, "version", lambda name: "2.2.1")
     assert tc.get_iree_version(wheel_script) == "2.2.1"
     assert tc.get_iree_version(tmp_path / "missing") == "2.2.1"
+    wheel_script.write_text("#!/bin/sh\nexit 1\n")
+    assert tc.get_iree_version(wheel_script) == "2.2.1"
 
     def missing(name):
         raise tc.PackageNotFoundError(name)

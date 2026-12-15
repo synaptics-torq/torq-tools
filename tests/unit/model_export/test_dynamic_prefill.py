@@ -27,7 +27,7 @@ def test_contract_has_one_token_symbol_and_static_state():
             validate_symbolic_decoder(model(**inputs))
 
 
-@pytest.mark.parametrize("sizes", [(), (0,), (-1,), (True,), (1, 1), (1, 2.5)])
+@pytest.mark.parametrize("sizes", [(), (0,), (-1,), (True,), (1,), (1, 1), (1, 2.5)])
 def test_invalid_sizes_fail(sizes):
     with pytest.raises(ValueError):
         canonical_sizes(sizes)

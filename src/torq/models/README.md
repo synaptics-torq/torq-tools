@@ -57,7 +57,7 @@ Precedence is command line > file > defaults. Overrides retain the default edit'
 
 ## Compiler setup and flags
 
-Use the compiler version validated by the model's `compile_flags.json`. Each version entry has `common` flags and optional component-specific groups such as `transformer` and `lm_head`. The exporter selects the installed version's entry; an unknown version warns and compiles without the model flags. User `--compile-flags` come last.
+Use the compiler version listed in the model's `compile_flags.json`. Each version entry has `common` flags and optional component-specific groups such as `transformer` and `lm_head`. The exporter selects the entry for the compiler in use. When there is no matching entry, the exporter warns and uses the compiler defaults. Symbolic exports with a timestamped development wheel use the latest model flags and log the selected version. User `--compile-flags` come last.
 
 The compiler Python package provides the compilation API and weight quantization tools. For binary compilation fallback, set `TORQ_COMPILER_PATH=/path/to/torq-compile` (or use `--compiler-path`); otherwise `torq-compile` is resolved on `PATH`.
 
@@ -73,6 +73,8 @@ For slow compiles, append `--torq-show-pass-progress` to `--compile-flags`.
 
 Model guides show the exact directory trees. Topology selectors such as vocabulary trimming and LM-head splitting get separate paths. Compilation uses the selected base or quantized variant; it does not rebuild other variants' compiled files. Regenerating a variant removes its stale compiled artifacts, while compiled base models can survive a run that uses the base ONNX only as input to quantization. Always deploy the artifacts from the selected variant together.
 
+For SmolLM2, `--split-lm-head` writes under `export/split_lm_head/` in the model directory. The unified decoder uses `export/` directly.
+
 The shared exporter puts `.vmfb` and imported `.mlir` files in that variant's `compiled/` directory. The `.mlir` files are diagnostic artifacts and are unnecessary on the board. Qwen uses its own Torq output layout, shown in its guide.
 
 Configuration, tokenizer files, chat templates, embeddings and vocabulary tables accompany the variants. When compiler flags include `--torq-convert-io-dtype`, `compiled/` receives runtime-dtype tables (bf16 embeddings and int32 token IDs). Ship the tables beside the VMFB that consumes them.
@@ -81,7 +83,7 @@ Configuration, tokenizer files, chat templates, embeddings and vocabulary tables
 
 LFM2.5, Gemma 3 (including FunctionGemma), Qwen, SmolLM2 and the LFM2-VL text decoder can export one decoder with symbolic token count `sequence_length`. Batch remains 1; position inputs and state capacities stay static. One compiled function supports decode (`S=1`) and the selected prompt chunk sizes. Split LM heads and vision components keep their own static entry points.
 
-From the host export environment, build LFM2.5 230M with explicit sizes for a first board run:
+Install `torq-compiler` v3.0.0 in the host export environment. This LFM2.5 230M recipe selects two explicit prefill sizes for a first board run.
 
 ```sh
 torq-export-model liquid -s 230m --batch-prefill-sizes 8,32
@@ -100,7 +102,7 @@ For automatic sizing, replace `--batch-prefill-sizes 8,32` with `--batch-prefill
 
 Use `--no-batch-prefill` to export a static decoder. Use a separate `--models-dir` when keeping both builds, since static and dynamic batch-prefill builds use the same output layout. The former `--batch-prefill N` syntax is now `--batch-prefill-sizes N`. Qwen's `--split-model` is incompatible with batch prefill. `--split-lm-head` is supported.
 
-Use compiler and board runtime wheels from the same release or source revision. The compiler must list `--torq-batch-sizes` in `torq-compile --help`. Compile runs default to automatic sizing when the compiler supports the flag. Otherwise they warn and fall back to static decode. Explicit batch-prefill requests fail if the flag is unavailable. When building locally, set `TORQ_WHEEL_VERSION` for `scripts/build_compiler_wheel.sh` to match a version in the model's `compile_flags.json`. A timestamped development wheel uses the latest model flags for symbolic exports and logs the selected version.
+Use compiler and board runtime wheels from the same release or source revision. The compiler must list `--torq-batch-sizes` in `torq-compile --help`. Compile runs default to automatic sizing when the compiler supports the flag. Otherwise they warn and fall back to static decode. Explicit batch-prefill requests fail if the flag is unavailable. For a source build targeting the v3.0.0 workflow, set `TORQ_WHEEL_VERSION=3.0.0` when building the compiler wheel to select the v3.0.0 model flag entry.
 
 The exporter passes `--torq-batch-sizes=1,...` and `--iree-scheduling-optimize-bindings=false` to the decoder only. The latter protects dynamic state outputs on affected compiler builds. Tiling diagnostics can include rejected candidate layouts. The exporter reports each VMFB path after a successful compile and saves the effective flags for each ONNX component in `compile_flags.json`.
 

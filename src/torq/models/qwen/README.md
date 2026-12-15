@@ -2,7 +2,7 @@
 
 See the [model export guide](../README.md) for setup, common flags, compiler configuration, output variants and cache behavior.
 
-Export pipeline for **Qwen3-0.6B** and **Qwen2.5-0.5B-Instruct**. One command converts the Hugging Face model to a static, INT4 weight-quantized model and compiles it to Torq VMFBs.
+Export pipeline for **Qwen3-0.6B** and **Qwen2.5-0.5B-Instruct**. One command converts the Hugging Face model to an INT4 weight-quantized model and compiles it to Torq VMFBs.
 
 ## Models
 
@@ -54,7 +54,7 @@ Use the `-s` value with the same architecture as `<hf-repo>`. Without `--gptq-ch
 - `--torq-disable-slicing`: the models are compiled without LinalgSlicing.
 - `--torq-prefetch-algorithm=stream-schedule`: overlaps weight transfers with computation, increasing overall throughput.
 - `--torq-dma-in-mtu=6 --torq-dma-out-mtu=6`: DMA burst length of 64 beats (default MTU 4, 16 beats). Longer bursts increase the DDR throughput and improves decode tok/s.
-- `--torq-max-nss-programs-size=12582912` (transformer only): sets the transformer program-size budget (about 11 MB).
+- `--torq-max-nss-programs-size=12582912` sets a 12 MiB program budget for the single-token transformer. Symbolic decoders use the [batch-prefill budget](../README.md#batched-prefill).
 
 ## Model-specific export flags
 

@@ -2,7 +2,7 @@
 
 See the [model export guide](../README.md) for setup, common flags, compiler configuration, output variants and cache behavior.
 
-Export pipeline for **Gemma-3 270M** (and 1B), converting the HuggingFace model to a static VMFB for the Torq board. By default the MatMul weights are **INT4** (block size 32, bf16 activations): GPTQ weights for the 270M instruct model, round-to-nearest for the other sources. The model is compiled with the stream-schedule prefetch (`--torq-prefetch-algorithm=stream-schedule`).
+Export pipeline for **Gemma-3 270M** (and 1B), converting the Hugging Face model to VMFB for the Torq board. With torq-compiler v3.0.0, the decoder is compiled for multiple prompt chunk sizes by default. The MatMul weights default to **INT4** (block size 32, bf16 activations): GPTQ weights for the 270M instruct model, round-to-nearest for the other sources. The model uses stream-schedule prefetch (`--torq-prefetch-algorithm=stream-schedule`).
 
 ## Source model
 
@@ -45,7 +45,7 @@ INT4 quantization uses round-to-nearest unless you supply `--gptq-checkpoint` fo
 ```
 HuggingFace (google/gemma-3-*)
   → Optimum ONNX export (fp32)
-  → make static (fixed KV cache, seq_len = --max-gen-tokens, default 256)
+  → prepare decoder (fixed KV cache, capacity = --max-gen-tokens, default 256)
   → post-static patches (fuse ops, combine KV I/O, optional vocab trim / lm-head split)
   → weight quantization (default int4, GPTQ for 270m instruct) with fp32 ONNX scales
   → compile to VMFB (IREE + Torq backend, stream-schedule prefetch)
@@ -59,7 +59,7 @@ From the torq-tools virtual environment:
 torq-export-model gemma3 --instruct-model --trim-vocab
 ```
 
-This is the model of the torq-examples `gemma3` demo (`Synaptics/gemma-3-270-GPTQ-int4-it-torq`). The command downloads the source and the GPTQ INT4 weights (the `gptq/` folder of that repository), builds the static model with a trimmed vocabulary and a separate LM head, quantizes the weights to INT4, and compiles `transformer.vmfb` and `lm_head.vmfb.trim` (the trimmed-vocabulary LM head). Equivalent module form: `python -m torq.models.gemma3.export …`.
+This is the model of the torq-examples `gemma3` demo (`Synaptics/gemma-3-270-GPTQ-int4-it-torq`). The command downloads the source and the GPTQ INT4 weights (the `gptq/` folder of that repository), builds the decoder with a trimmed vocabulary and a separate LM head, quantizes the weights to INT4, and compiles `transformer.vmfb` and `lm_head.vmfb.trim` (the trimmed-vocabulary LM head). Pass `--no-batch-prefill` to compile a single-token decoder.
 
 The `.vmfb` files and the host files (`token_embeddings.npy` in bf16, `token_id_lut.npy` in int32, `tokenizer.json`, `config.json`) are in `models/google/gemma-3-270m-it/export/trim/split_lm_head/quantized/static/compiled/`. Copy this directory to the board and pass its `transformer.vmfb` with `-m` to the torq-examples `gemma3` demo.
 

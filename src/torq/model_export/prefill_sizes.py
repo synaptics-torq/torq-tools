@@ -277,9 +277,11 @@ def _projections_mlir(module):
             def visit(value):
                 if value in visited:
                     return True
-                if not isinstance(value, ir.OpResult):
-                    return False
                 producer = value.owner
+                # Older MLIR bindings expose operands as generic Value objects.
+                if isinstance(producer, ir.Block):
+                    return False
+                producer = producer.operation
                 if producer.regions or producer.name == 'util.global.load':
                     return False
                 if not all(visit(i) for i in producer.operands):
