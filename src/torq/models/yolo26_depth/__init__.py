@@ -9,7 +9,7 @@ from ...utils.logging import add_logging_args
 
 STRIDE: Final[int] = 32
 DEFAULT_SIZE: Final[int] = 448
-MODEL_SIZES: Final[list[str]] = ["n"]
+MODEL_SIZES: Final[list[str]] = ["n", "s"]
 DEFAULT_MODELS_DIR: Final[str] = "models"
 
 
