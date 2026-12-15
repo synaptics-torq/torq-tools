@@ -9,6 +9,7 @@ from .smollm2 import add_smollm2_export_args
 from .gemma3 import add_gemma3_export_args
 from .liquid import add_liquid_export_args, add_liquid_vl_export_args
 from .qwen import add_qwen_export_args
+from .yolo26_depth import add_yolo26_depth_export_args
 
 
 def main():
@@ -36,6 +37,9 @@ def main():
     qwen = model.add_parser("qwen", help="Export Qwen to Torq")
     add_qwen_export_args(qwen)
 
+    yolo26_depth = model.add_parser("yolo26-depth", help="Export YOLO26 depth estimation to Torq")
+    add_yolo26_depth_export_args(yolo26_depth)
+
     args = parser.parse_args()
 
     if args.model_name == "moonshine":
@@ -59,6 +63,9 @@ def main():
     elif args.model_name == "qwen":
         from .qwen.export import export_qwen_from_args
         export_qwen_from_args(args)
+    elif args.model_name == "yolo26-depth":
+        from .yolo26_depth.export import export_yolo26_depth_from_args
+        export_yolo26_depth_from_args(args)
 
 
 if __name__ == "__main__":

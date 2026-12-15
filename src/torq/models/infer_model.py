@@ -9,6 +9,7 @@ from .smollm2 import add_smollm2_infer_args
 from .gemma3 import add_gemma3_infer_args
 from .liquid import add_liquid_infer_args
 from .qwen import add_qwen_infer_args
+from .yolo26_depth import add_yolo26_depth_infer_args
 
 
 def main():
@@ -33,6 +34,9 @@ def main():
     qwen = model.add_parser("qwen", help="Run Qwen inference")
     add_qwen_infer_args(qwen)
 
+    yolo26_depth = model.add_parser("yolo26-depth", help="Run YOLO26 depth estimation")
+    add_yolo26_depth_infer_args(yolo26_depth)
+
     args = parser.parse_args()
 
     if args.model_name == "moonshine":
@@ -53,6 +57,9 @@ def main():
     elif args.model_name == "qwen":
         from .qwen.infer import infer_qwen
         infer_qwen(args)
+    elif args.model_name == "yolo26-depth":
+        from .yolo26_depth.infer import infer_yolo26_depth
+        infer_yolo26_depth(args)
 
 
 if __name__ == "__main__":
