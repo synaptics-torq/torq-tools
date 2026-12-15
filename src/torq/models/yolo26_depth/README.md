@@ -2,12 +2,13 @@
 
 See the [model export guide](../README.md) for setup and common flags.
 
-Export pipeline for **YOLO26-depth** (Ultralytics), nano and small: monocular depth in meters from one RGB image, as a static int8 model that runs entirely on the NPU (no CSS, no host fallback).
+Export pipeline for **YOLO26-depth** (Ultralytics), nano, small and large: monocular depth in meters from one RGB image, as a static int8 model that runs entirely on the NPU (no CSS, no host fallback).
 
 | `--model-size` | Input | Depth map | NPU (SL2610) | CPU, 2 cores, same int8 model | Agreement with fp32 |
 |---|---|---|---|---|---|
 | `n` (default) | 448x448 | 112x112 | 42.9 ms | 219 ms | 0.993 log-depth correlation, 99.8% of pixels within 25% |
 | `s` | 448x448 | 112x112 | 65.0 ms | 335 ms | 0.995 log-depth correlation, 99.8% of pixels within 25% |
+| `l` | 448x448 | 112x112 | 187 ms | 928 ms | 0.993 log-depth correlation, 99.9% of pixels within 25% |
 
 Agreement is measured on 32 COCO images that were not used for calibration. It is not ground-truth accuracy.
 
@@ -17,7 +18,7 @@ The export needs `ultralytics` (8.4.104 or newer), `onnx2tf` 1.28, `tensorflow` 
 
 ```sh
 torq-export-model yolo26-depth                     # nano, 448x448
-torq-export-model yolo26-depth --model-size s      # small
+torq-export-model yolo26-depth --model-size s      # small; l: large
 torq-export-model yolo26-depth -s 320 --skip-torq  # stop after the int8 TFLite
 torq-export-model yolo26-depth --calib-dir photos  # calibrate on your own images
 
