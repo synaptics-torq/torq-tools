@@ -4,6 +4,10 @@ Common setup, flags and artifact conventions for `torq-export-model`. Exporters 
 
 Model recipes: [Qwen](qwen/README.md), [Gemma 3 / FunctionGemma](gemma3/README.md), [LFM2.5](liquid/README.md), and [LFM2-VL](liquid/README_VL.md).
 
+> [!IMPORTANT]
+> In Torq-tools v0.10.0 `-c/--context-length` replaces `-t/--max-gen-tokens` for static decoder export and inference.  Dynamic ONNX inference now uses `--max-new-tokens` for its output limit.
+> Exporter constructors and static runner constructors and loaders take `context_length`, dynamic runner constructors and loaders take `max_new_tokens`. The shared decoder `run()` method takes `token_limit` for an optional per-call override.
+
 ## Setup and pipeline
 
 Install the project in a virtual environment as described in [CONTRIBUTING.md](../../../CONTRIBUTING.md#development-environment). Authenticate with `hf auth login` or set `HF_TOKEN` for private or gated Hugging Face repositories. Source models are downloaded on first use unless a local source is supplied.
@@ -15,7 +19,7 @@ A normal run loads or exports source ONNX, makes the model static or prepares a 
 | Flag | Meaning |
 |---|---|
 | `-s, --model-size` | Select a checkpoint; choices and defaults depend on the model |
-| `-t, --max-gen-tokens N` | Static decoder context / KV-cache capacity (normally 256) |
+| `-c, --context-length N` | Static decoder context / KV-cache capacity (2048 by default, 256 for Qwen3) |
 | `--instruct-model` | Select an instruct-tuned checkpoint, where available |
 | `--hf-repo`, `--hf-repo-subdir` | Override the source repository and optional subdirectory |
 | `--onnx-source-dir DIR` | Use local source ONNX and skip downloading; include configuration, tokenizer metadata and chat templates required by the model |
@@ -35,6 +39,8 @@ A normal run loads or exports source ONNX, makes the model static or prepares a 
 | `--skip-torq` | Stop after ONNX processing |
 | `--skip-validation` | Skip ONNX Runtime validation of edited models |
 | `--compile-flags …` | Extra compiler flags, placed last on the command line; override the validated model flags |
+
+The static decoder context is shared by the tokenized prompt and generated continuation. Pass the exported capacity as `--context-length` for static ONNX inference. Use `--max-new-tokens` to cap the generated continuation in dynamic ONNX inference.
 
 Hosted GPTQ weights must match the source model. Source overrides use round-to-nearest unless you supply a matching local checkpoint. See the model guide for supported hosted checkpoints and [Qwen calibration](qwen/int4quant/README.md) for a calibration recipe.
 
@@ -98,7 +104,7 @@ python LiquidAI/LiquidAI-LFM2.5/src/infer.py -m /path/to/bundle/transformer.vmfb
 
 Startup logs the active chunk sizes. Use a prompt of at least eight tokens to exercise a batch in this example. Repeat with `--no-batch-prefill` for a single-token comparison on the same VMFB.
 
-For automatic sizing, replace `--batch-prefill-sizes 8,32` with `--batch-prefill`. The [size probe](../model_export/doc/prefill_sizes.md) measures projections from the final decoder graph, can take several minutes on a cold cache, and writes its report under the model directory's `prefill-probes/`. A failed probe asks for explicit sizes. ONNX-only export defaults to static decode. Pass explicit sizes with `--skip-torq` to save symbolic ONNX, then pass the sizes to the compiler if compiling the ONNX separately. Sizes must be distinct positive integers within `--max-gen-tokens` (the context capacity), with at least one size greater than 1.
+For automatic sizing, replace `--batch-prefill-sizes 8,32` with `--batch-prefill`. The [size probe](../model_export/doc/prefill_sizes.md) measures projections from the final decoder graph, can take several minutes on a cold cache, and writes its report under the model directory's `prefill-probes/`. A failed probe asks for explicit sizes. ONNX-only export defaults to static decode. Pass explicit sizes with `--skip-torq` to save symbolic ONNX, then pass the sizes to the compiler if compiling the ONNX separately. Sizes must be distinct positive integers within `--context-length` (the context capacity), with at least one size greater than 1.
 
 Use `--no-batch-prefill` to export a static decoder. Use a separate `--models-dir` when keeping both builds, since static and dynamic batch-prefill builds use the same output layout. The former `--batch-prefill N` syntax is now `--batch-prefill-sizes N`. Qwen's `--split-model` is incompatible with batch prefill. `--split-lm-head` is supported.
 

@@ -5,6 +5,7 @@
 
 import argparse
 from importlib import import_module
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,13 +30,50 @@ def test_split_lm_head_on_and_batch_prefill_default():
     assert off.batch_prefill is False
 
 
+def test_smollm2_context_default(monkeypatch):
+    from torq.models.smollm2 import export
+
+    parser = argparse.ArgumentParser()
+    export.add_smollm2_export_args(parser)
+    config = SimpleNamespace(num_attention_heads=9, hidden_size=576, vocab_size=49152)
+    monkeypatch.setattr(export.AutoConfig, "from_pretrained", lambda *args, **kwargs: config)
+
+    assert parser.parse_args([]).context_length == 2048
+    assert export.SmolLM2ModelExporter()._context_length == 2048
+
+
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ([], 256),
+        (["-s", "qwen2.5-0.5b-instruct"], 2048),
+        (["--hf-repo", "example/qwen2-finetune"], 2048),
+        (["--context-length", "2048"], 2048),
+        (["-s", "qwen2.5-0.5b-instruct", "-c", "256"], 256),
+    ],
+)
+def test_qwen_export_context_follows_source_config(flags, expected, monkeypatch, capsys):
+    from torq.models.qwen import export
+
+    def load_config(repo, **kwargs):
+        model_type = "qwen3" if repo == export.DEFAULT_HF_REPO else "qwen2"
+        return export.AutoConfig.for_model(model_type)
+
+    parser = argparse.ArgumentParser()
+    export.add_qwen_export_args(parser)
+    monkeypatch.setattr(export.AutoConfig, "from_pretrained", load_config)
+
+    export.export_qwen_from_args(parser.parse_args(["--view-graph-edits", *flags]))
+    assert f"PrecomputeRotaryTables:[{expected}]" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("model", ["gemma3", "qwen"])
 def test_batch_prefill_preflight_precedes_gptq_download(model, monkeypatch):
     cli = import_module(f"torq.models.{model}.export")
     parser = argparse.ArgumentParser()
     getattr(cli, f"add_{model}_export_args")(parser)
     args = parser.parse_args(["--batch-prefill"])
-    exporter = argparse.Namespace(_static_models=True, _max_gen_tokens=256)
+    exporter = argparse.Namespace(_static_models=True, _context_length=256)
     monkeypatch.setattr(cli, f"{model.capitalize()}ModelExporter", lambda *args, **kwargs: exporter)
 
     def missing_compiler(*args):

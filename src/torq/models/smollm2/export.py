@@ -11,7 +11,7 @@ import onnx
 import onnx_graphsurgeon as gs
 from transformers import AutoConfig
 
-from . import add_smollm2_export_args
+from . import DEFAULT_CONTEXT_LENGTH, add_smollm2_export_args
 from ._inference import SmolLM2Dynamic, SmolLM2Static, _repo_id_for_size
 from ...graph_edit.edits import DecoderGraphEditor
 from ...graph_edit.harness import EditSpec, GraphEditHarness, ctx, render_graph_edit_plan
@@ -34,7 +34,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
         extract_embeddings: bool = False,
         static_models: bool = True,
         *,
-        max_gen_tokens: int = 64,
+        context_length: int = DEFAULT_CONTEXT_LENGTH,
         batch_prefill: bool = False,
         batch_prefill_sizes: tuple[int, ...] | None = None,
         split_lm_head: bool = False,
@@ -49,7 +49,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             raise ValueError("split LM head requires decoder conversion")
         self._instruct_model = instruct_model
         self._extract_embeddings = extract_embeddings
-        self._max_gen_tokens = max_gen_tokens
+        self._context_length = context_length
         self._onnx_source_dir = validate_onnx_source_dir(
             onnx_source_dir, required_files=("tokenizer.json",)
         )
@@ -129,7 +129,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
         ]
         patch = [
             *([EditSpec("ResolveAttentionReshape")] if self._symbolic_prefill else []),
-            EditSpec("PrecomputeRotaryTables", (self._max_gen_tokens,)),
+            EditSpec("PrecomputeRotaryTables", (self._context_length,)),
             EditSpec("EliminateTranspose"),
             EditSpec("CollapseReshapeChain"),
             EditSpec("FoldScalarMatMul"),
@@ -185,7 +185,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             self._onnx_export_dtype,
             **self._editor_dump_kwargs(self._export_path_for_component("model")),
         )
-        editor.fix_io(self._max_gen_tokens, chunk_len=self._prefill_chunk_len)
+        editor.fix_io(self._context_length, chunk_len=self._prefill_chunk_len)
 
         blocks = self.graph_edit_blocks()
         # Remove isNaN ops
@@ -209,7 +209,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             self._harness,
             {
                 "cur_len": cur_len,
-                "max_tokens": self._max_gen_tokens,
+                "max_tokens": self._context_length,
                 "export_dtype": self._onnx_export_dtype,
             },
         )
@@ -238,7 +238,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
         editor.combine_kv_io_tensors([
             1,                                                              # B
             self._config.num_key_value_heads,                               # H
-            self._max_gen_tokens,                                           # L
+            self._context_length,                                           # L
             self._config.hidden_size // self._config.num_attention_heads    # D
         ])
         editor.read_only_kv_cache(
@@ -276,7 +276,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             self._export_paths["model"],
             self._onnx_dir / "model.onnx",
             static_models=self._static_models,
-            max_gen_tokens=self._max_gen_tokens,
+            context_length=self._context_length,
             instruct_model=self._instruct_model,
             repo_id=self._hf_repo,
             n_iters=n_iters,
@@ -290,7 +290,7 @@ def export_smollm2_from_args(args: argparse.Namespace):
         args.instruct_model,
         args.extract_embeddings,
         not args.dynamic_models,
-        max_gen_tokens=args.max_gen_tokens,
+        context_length=args.context_length,
         split_lm_head=args.split_lm_head,
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,

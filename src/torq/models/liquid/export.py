@@ -11,7 +11,7 @@ import onnx
 import onnx_graphsurgeon as gs
 from torq.utils.logging import configure_logging
 
-from . import add_liquid_export_args
+from . import DEFAULT_CONTEXT_LENGTH, add_liquid_export_args
 from ._graph import LiquidOnnxGraphEditor
 from ._inference import LiquidDynamic, LiquidStatic
 from ...graph_edit.harness import EditSpec, GraphEditHarness, ctx, render_graph_edit_plan
@@ -49,7 +49,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
     custom ops, plus dynamic KV cache and a `num_logits_to_keep` scalar
     input.  This exporter:
         1. Replaces the custom ops with standard ONNX ops.
-        2. Makes KV cache static (fixed `max_gen_tokens` sequence length).
+        2. Makes KV cache static (fixed `context_length` sequence length).
         3. Folds `num_logits_to_keep` to the constant 1.
         4. Optionally extracts the (large) token-embedding LUT.
         5. Optionally compiles the static ONNX to a BF16 VMFB.
@@ -61,7 +61,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
         extract_embeddings: bool = False,
         static_models: bool = True,
         *,
-        max_gen_tokens: int = 256,
+        context_length: int = DEFAULT_CONTEXT_LENGTH,
         batch_prefill: bool = False,
         batch_prefill_sizes: tuple[int, ...] | None = None,
         model_dtype: str = "fp32",
@@ -74,7 +74,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
     ):
         self._extract_embeddings = extract_embeddings
         self._read_only_kv_cache = True
-        self._max_gen_tokens = max_gen_tokens
+        self._context_length = context_length
         self._onnx_source_dir = onnx_source_dir
         self._model_size = model_size
         self._hf_repo = HF_REPO_BASE[model_size]
@@ -464,7 +464,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
             ],
         }
         patch = [
-            EditSpec("PrecomputeRotaryTables", (self._max_gen_tokens,)),
+            EditSpec("PrecomputeRotaryTables", (self._context_length,)),
             EditSpec("EliminateTranspose"),
             EditSpec("CollapseReshapeChain"),
             EditSpec("CollapseGQABroadcast"),
@@ -496,12 +496,12 @@ class LiquidModelExporter(OnnxModelExporterBase):
         )
 
         # Fix all dynamic IO dims first.
-        editor.fix_io(self._max_gen_tokens, chunk_len=chunk_len)
+        editor.fix_io(self._context_length, chunk_len=chunk_len)
         if chunk_len is None:
             mask = next((inp for inp in editor.graph.inputs if inp.name == "attention_mask"), None)
             if mask is not None:
                 from ...graph_edit.onnx import rewire_consumers
-                rewire_consumers(list(mask.outputs), mask, gs.Constant("static_attention_mask", np.ones([1, self._max_gen_tokens], dtype=mask.dtype)))
+                rewire_consumers(list(mask.outputs), mask, gs.Constant("static_attention_mask", np.ones([1, self._context_length], dtype=mask.dtype)))
                 editor.graph.inputs.remove(mask)
 
         # Fold `num_logits_to_keep` -> constant 1 (autoregressive decode).
@@ -557,7 +557,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
             self._harness,
             {
                 "cur_len": cur_len,
-                "max_tokens": self._max_gen_tokens,
+                "max_tokens": self._context_length,
                 "export_dtype": self._onnx_export_dtype,
                 "chunk_len": chunk_len,
             },
@@ -1071,7 +1071,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
         editor.combine_kv_io_tensors([
             1,                          # B
             self._num_key_value_heads,  # H
-            self._max_gen_tokens,       # L
+            self._context_length,       # L
             self._head_dim              # D
         ])
         if self._read_only_kv_cache:
@@ -1168,7 +1168,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
             # the prompt budget, so validation prompts are left unpadded.
             runner = LiquidStatic.from_onnx(
                 self._export_paths["model"],
-                self._max_gen_tokens,
+                self._context_length,
                 n_threads=n_threads,
                 instruct_model=True,
                 repo_id=self._hf_repo,
@@ -1179,7 +1179,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
         else:
             runner = LiquidDynamic.from_onnx(
                 self._export_paths["model"],
-                max_gen_tokens=self._max_gen_tokens,
+                max_new_tokens=self._context_length,
                 n_threads=n_threads,
                 instruct_model=True,
                 repo_id=self._hf_repo,
@@ -1189,7 +1189,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
         try:
             val_runner = LiquidDynamic.from_onnx(
                 self._val_model_path,
-                max_gen_tokens=self._max_gen_tokens,
+                max_new_tokens=self._context_length,
                 n_threads=n_threads,
                 instruct_model=True,
                 repo_id=self._hf_repo,
@@ -1216,7 +1216,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
             except Exception as e:
                 self._logger.error("(ONNX-validation) [iter %d] failed: %s", i, e)
         if self._static_models and val_runner is not None:
-            validate_long_context(self._logger, runner, val_runner, self._max_gen_tokens)
+            validate_long_context(self._logger, runner, val_runner, self._context_length)
 
     def dynamic_quantize_models(
         self,
@@ -1393,7 +1393,7 @@ def export_liquid_from_args(args: argparse.Namespace):
         args.model_size,
         args.extract_embeddings,
         not args.dynamic_models,
-        max_gen_tokens=args.max_gen_tokens,
+        context_length=args.context_length,
         batch_prefill=None,
         model_dtype=args.model_dtype,
         models_dir=args.models_dir,

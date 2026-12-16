@@ -21,7 +21,7 @@ torq-export-model qwen -s qwen2.5-0.5b-instruct
 The command does these steps:
 
 1. It exports the Hugging Face model to ONNX with optimum.
-2. It makes a static decoder with a 256-slot KV cache. Compile runs give it a symbolic token count for batched prefill; `--no-batch-prefill` keeps a single-token decoder.
+2. It makes a static decoder with a 256-slot KV cache for Qwen3 or a 2048-slot KV cache for Qwen2.5. Compile runs give it a symbolic token count for batched prefill. Use `--no-batch-prefill` for a single-token decoder.
 3. It moves the token embeddings to the host (`token_embeddings.npy`), trims the output vocabulary to Latin text, punctuation and digits (`token_id_lut.npy`) and writes the LM head as a separate model.
 4. It uses read-only KV caches and outputs only the new token's cache rows (see [Read-only KV cache](../README.md#read-only-kv-cache)).
 5. It quantizes all MatMul weights of the transformer and the LM head to INT4 `DequantizeLinear` (block size 32, fp32 ONNX scales). The INT4 weights come from GPTQ, downloaded from the `gptq/` folder of the Torq model repository.
@@ -61,6 +61,7 @@ Use the `-s` value with the same architecture as `<hf-repo>`. Without `--gptq-ch
 | Flag | Description |
 |---|---|
 | `-s, --model-size` | Model to export (see [Models](#models)) |
+| `-c, --context-length N` | Override the KV-cache capacity derived from the source model configuration |
 | `--split-model` | Also split the transformer into Part A and Part B |
 
 ## Output layout
@@ -97,7 +98,7 @@ Run an exported ONNX decoder with one or more prompts.
 ```sh
 torq-infer-model qwen \
     -m /path/to/transformer.onnx \
-    --max-gen-tokens 256 \
+    --context-length 256 \
     "What is machine learning?" \
     "Explain neural networks."
 ```

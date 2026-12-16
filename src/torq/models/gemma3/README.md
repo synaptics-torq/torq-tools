@@ -45,7 +45,7 @@ INT4 quantization uses round-to-nearest unless you supply `--gptq-checkpoint` fo
 ```
 HuggingFace (google/gemma-3-*)
   → Optimum ONNX export (fp32)
-  → prepare decoder (fixed KV cache, capacity = --max-gen-tokens, default 256)
+  → prepare decoder (fixed KV cache, capacity = --context-length, default 2048)
   → post-static patches (fuse ops, combine KV I/O, optional vocab trim / lm-head split)
   → weight quantization (default int4, GPTQ for 270m instruct) with fp32 ONNX scales
   → compile to VMFB (IREE + Torq backend, stream-schedule prefetch)
@@ -132,7 +132,7 @@ For separate quantization, sensitivity analysis, mixed precision, compilation an
 Run the exported ONNX model with a prompt:
 
 ```sh
-torq-infer-model gemma3 -m /path/to/transformer.onnx --max-gen-tokens 256 --instruct-model "Capital of France?"
+torq-infer-model gemma3 -m /path/to/transformer.onnx --context-length 2048 --instruct-model "Capital of France?"
 # module form: python -m torq.models.gemma3.infer …
 ```
 

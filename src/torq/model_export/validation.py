@@ -45,7 +45,7 @@ def validate_decoder_only_onnx(
     reference_model_path: str | os.PathLike,
     *,
     static_models: bool,
-    max_gen_tokens: int,
+    context_length: int,
     instruct_model: bool = False,
     repo_id: str | None = None,
     n_iters: int = 5,
@@ -75,7 +75,7 @@ def validate_decoder_only_onnx(
             split_model_kwargs["lm_head_path"] = lm_head_path
         runner = static_cls.from_onnx(
             model_path,
-            max_gen_tokens,
+            context_length,
             max_inp_len=max_inp_len,
             n_threads=n_threads,
             instruct_model=instruct_model,
@@ -86,7 +86,7 @@ def validate_decoder_only_onnx(
     else:
         runner = dynamic_cls.from_onnx(
             model_path,
-            max_gen_tokens=max_gen_tokens,
+            max_new_tokens=context_length,
             max_inp_len=max_inp_len,
             n_threads=n_threads,
             instruct_model=instruct_model,
@@ -96,7 +96,7 @@ def validate_decoder_only_onnx(
     val_runner = dynamic_cls.from_onnx(
         Path(reference_model_path),
         max_inp_len=max_inp_len,
-        max_gen_tokens=max_gen_tokens,
+        max_new_tokens=context_length,
         n_threads=n_threads,
         instruct_model=instruct_model,
         repo_id=repo_id,
@@ -130,7 +130,7 @@ def validate_decoder_only_onnx(
     )
 
     if static_models:
-        validate_long_context(logger, runner, val_runner, max_gen_tokens, sliding_window)
+        validate_long_context(logger, runner, val_runner, context_length, sliding_window)
 
 
 def validate_long_context(logger, runner, reference, capacity: int, window: int | None = None):

@@ -66,7 +66,7 @@ def test_validation_passes_tools_and_complete_prompt_limit(static_models):
     tools = [{"type": "function", "function": {"name": "temperature"}}]
     validate_decoder_only_onnx(
         logging.getLogger(__name__), static_cls, dynamic_cls, "model.onnx", "source.onnx",
-        static_models=static_models, max_gen_tokens=256, instruct_model=True,
+        static_models=static_models, context_length=256, instruct_model=True,
         max_inp_len=224, prompts=("London",), n_iters=1,
         runner_kwargs={"tools": tools},
     )

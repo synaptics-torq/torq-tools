@@ -40,6 +40,7 @@ import onnx_graphsurgeon as gs
 from torq.utils.logging import configure_logging
 from torq.utils.onnx import check_dynamic_shapes, save_onnx
 
+from . import DEFAULT_CONTEXT_LENGTH
 from .export import (
     LiquidModelExporter,
 )
@@ -90,7 +91,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
     def __init__(
         self,
         *,
-        max_gen_tokens: int = 256,
+        context_length: int = DEFAULT_CONTEXT_LENGTH,
         batch_prefill: bool = False,
         batch_prefill_sizes: tuple[int, ...] | None = None,
         models_dir: str | os.PathLike = "models",
@@ -109,7 +110,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
         self._extract_embeddings = False
         # The VL demo engine writes whole caches back, and the image prefill chain shares them.
         self._read_only_kv_cache = False
-        self._max_gen_tokens = max_gen_tokens
+        self._context_length = context_length
         # --split-lm-head (gemma3-style, as in LiquidModelExporter) turns the
         # decode model and, when exported, the batch-prefill model into
         # bodies (lm_head dropped, last_hidden_states output) + emits a
@@ -788,7 +789,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
 def export_liquid_vl_from_args(args: argparse.Namespace):
     configure_logging(args.logging)
     exporter = LiquidVLModelExporter(
-        max_gen_tokens=args.max_gen_tokens,
+        context_length=args.context_length,
         batch_prefill=None,
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,

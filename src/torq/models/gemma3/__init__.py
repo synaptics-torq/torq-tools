@@ -4,12 +4,12 @@ from typing import Final
 from ...utils.compile import add_torq_args
 from ...utils.demo import add_common_args
 from ...utils.logging import add_logging_args
-from ...utils.onnx import add_onnx_args, add_llm_args
+from ...utils.onnx import add_llm_infer_token_args, add_onnx_args, add_llm_args
 from ...graph_edit.harness import add_graph_edit_harness_args
 
 
 DEFAULT_MODEL_SIZE: Final[str] = "270m"
-DEFAULT_GEN_TOKENS: Final[int] = 256
+DEFAULT_CONTEXT_LENGTH: Final[int] = 2048
 DEFAULT_IS_INSTRUCT: Final[bool] = False
 MODEL_SIZES: Final[list[str]] = ["270m", "1b"]
 TRIM_VOCAB_GROUPS: Final[list[str]] = ["latin", "punct", "digits", "digits-non-latin", "other"]
@@ -25,7 +25,7 @@ def add_gemma3_export_args(parser: argparse.ArgumentParser):
         model_name="Gemma3",
         model_sizes=MODEL_SIZES,
         default_model_size=DEFAULT_MODEL_SIZE,
-        max_gen_tokens=DEFAULT_GEN_TOKENS,
+        context_length=DEFAULT_CONTEXT_LENGTH,
         instruct=True,
         split_lm_head=True,
         batch_prefill=True,
@@ -127,11 +127,7 @@ def add_gemma3_infer_args(parser: argparse.ArgumentParser):
         default=DEFAULT_MODEL_SIZE,
         help="Gemma3 model size (default: %(default)s)"
     )
-    parser.add_argument(
-        "--max-gen-tokens",
-        type=int,
-        help="Maximum tokens to generate",
-    )
+    add_llm_infer_token_args(parser)
     parser.add_argument(
         "--max-inp-len",
         type=int,

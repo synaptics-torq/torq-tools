@@ -75,7 +75,7 @@ def test_decoder_flags_config_and_companion_scope(tmp_path, monkeypatch):
 
 
 def test_onnx_only_explicit_sizes_and_conflicts():
-    export = SimpleNamespace(_static_models=True, _max_gen_tokens=16)
+    export = SimpleNamespace(_static_models=True, _context_length=16)
     args = SimpleNamespace(batch_prefill=None, batch_prefill_sizes=(1, 8), skip_torq=True, compiler_path=None)
     configure_batch_prefill(export, args)
     assert export._symbolic_prefill
@@ -92,7 +92,7 @@ def test_onnx_only_explicit_sizes_and_conflicts():
 
 
 def test_split_decoder_default_falls_back_but_explicit_request_fails(caplog):
-    export = SimpleNamespace(_static_models=True, _split_model=True, _max_gen_tokens=16)
+    export = SimpleNamespace(_static_models=True, _split_model=True, _context_length=16)
     args = SimpleNamespace(batch_prefill=None, batch_prefill_sizes=None, skip_torq=False, compiler_path=None)
     configure_batch_prefill(export, args)
     assert not export._symbolic_prefill
@@ -103,7 +103,7 @@ def test_split_decoder_default_falls_back_but_explicit_request_fails(caplog):
 
 
 def test_unsupported_compiler_default_falls_back_but_explicit_request_fails(tmp_path, caplog):
-    export = SimpleNamespace(_static_models=True, _max_gen_tokens=16)
+    export = SimpleNamespace(_static_models=True, _context_length=16)
     for compiler in (tmp_path / "missing", "true"):  # not runnable; runs without the flag
         args = SimpleNamespace(batch_prefill=None, batch_prefill_sizes=None, skip_torq=False, compiler_path=compiler)
         configure_batch_prefill(export, args)
@@ -125,7 +125,7 @@ def test_automatic_probe_uses_final_path_target_and_flags(tmp_path, monkeypatch)
 
     monkeypatch.setattr("torq.model_export.prefill_sizes.recommend", recommend)
     path = tmp_path / "converted.onnx"
-    export = SimpleNamespace(_symbolic_prefill=True, _batch_prefill_sizes=(), _max_gen_tokens=16,
+    export = SimpleNamespace(_symbolic_prefill=True, _batch_prefill_sizes=(), _context_length=16,
                              _models_dir=tmp_path, _export_paths={"model": path})
     flags = ["--torq-hw=SR200", "--torq-max-nss-programs-size=12582912", "--torq-convert-dtypes"]
     result = decoder_compile_flags(export, flags, "model")
@@ -157,7 +157,7 @@ def test_release_profile_applies_budget_and_only_defaults_decoder_sizes(tmp_path
     export._batch_prefill_sizes = ()
     export._probe_batch_prefill = True
     export._export_paths = {"model": tmp_path / "transformer.onnx"}
-    export._max_gen_tokens = 256
+    export._context_length = 2048
     export._models_dir = tmp_path
     monkeypatch.setattr("torq.model_export.prefill._resolve_compiler", lambda _: "compiler")
     monkeypatch.setattr("torq.model_export.prefill_sizes.recommend", lambda *_args, **_kwargs: SimpleNamespace(chosen=(8,)))
@@ -241,7 +241,7 @@ def test_liquid_static_positions_preserve_source_integer_type(tmp_path, squeeze,
                                helper.make_tensor("offsets", dtype, [1, 3], [0, 1, 2])])
     source = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
     source.ir_version = 10
-    exporter = SimpleNamespace(_max_gen_tokens=256, _onnx_export_dtype=TensorProto.FLOAT,
+    exporter = SimpleNamespace(_context_length=256, _onnx_export_dtype=TensorProto.FLOAT,
                                _gqa_seqlen_inputs={"length"}, _harness=None,
                                _export_path_for_component=lambda _: tmp_path / "model.onnx",
                                _editor_dump_kwargs=lambda _: {},
@@ -258,7 +258,7 @@ def test_symbolic_export_does_not_write_batch_sizes_to_config(tmp_path):
     from support.model_export import StubExporter
 
     exporter = StubExporter(tmp_path, {"model": model(input_ids=[1, "sequence_length"])})
-    exporter._symbolic_prefill, exporter._batch_prefill_sizes, exporter._max_gen_tokens = True, (), 4
+    exporter._symbolic_prefill, exporter._batch_prefill_sizes, exporter._context_length = True, (), 4
     validated = []
     exporter.validate_onnx = lambda: validated.append(True)
     exporter.export_onnx(cleanup=False)
@@ -317,7 +317,7 @@ def test_release_profiles_match_exporter_keys(monkeypatch):
         exporter = cls.__new__(cls)
         exporter.__dict__.update(
             _logger=logging.getLogger(__name__), _symbolic_prefill=True, _split_lm_head=True, _hf_repo=repo,
-            _max_gen_tokens=context, _model_dtype="fp32", _dynamic_quantize=precision == "w8a8",
+            _context_length=context, _model_dtype="fp32", _dynamic_quantize=precision == "w8a8",
             _gptq_checkpoint="gptq" if precision == "gptq-int4" else None,
             _weight_quantization="int4" if precision == "gptq-int4" else None)
         assert exporter._decoder_compile_flags([], "model")["decoder"], (repo, precision, context)

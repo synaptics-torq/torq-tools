@@ -232,19 +232,20 @@ def add_llm_args(
     model_name: str,
     model_sizes: list[str] | None = None,
     default_model_size: str | None = None,
-    max_gen_tokens: int,
+    context_length: int | None,
     instruct: bool = False,
     split_lm_head: bool = False,
     batch_prefill: bool = False,
 ):
-    """LLM export args: ``-t/--max-gen-tokens`` and optional
+    """LLM export args: ``-c/--context-length`` and optional
     ``--instruct-model`` on top of the shared decoder args."""
+    default_context = "depends on source model" if context_length is None else "%(default)s"
     parser.add_argument(
-        "-t",
-        "--max-gen-tokens",
+        "-c",
+        "--context-length",
         type=int,
-        default=max_gen_tokens,
-        help="Maximum number of tokens to generate (default: %(default)s)",
+        default=context_length,
+        help=f"Static decoder context capacity (default: {default_context})",
     )
     if instruct:
         parser.add_argument(
@@ -261,6 +262,24 @@ def add_llm_args(
         split_lm_head=split_lm_head,
         batch_prefill=batch_prefill,
     )
+
+
+def add_llm_infer_token_args(parser: argparse.ArgumentParser) -> None:
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--context-length", type=int, help="Exported context capacity for static models")
+    limits.add_argument("--max-new-tokens", type=int, help="Maximum generated tokens for dynamic models")
+
+
+def llm_infer_token_limit(args: argparse.Namespace) -> int | None:
+    if args.dynamic_model:
+        if args.context_length is not None:
+            raise ValueError("--context-length requires a static model")
+        return args.max_new_tokens
+    if args.max_new_tokens is not None:
+        raise ValueError("--max-new-tokens requires --dynamic-model")
+    if args.context_length is None or args.context_length < 1:
+        raise ValueError("A positive --context-length is required for static models")
+    return args.context_length
 
 
 def validate_onnx_source_dir(

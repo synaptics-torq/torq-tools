@@ -89,7 +89,7 @@ class _DemoDynamic(_DemoMixin, DynamicDecoderOnlyRunner):
             model,
             _CONFIG,
             max_prompt_tokens=4,
-            max_gen_tokens=3,
+            max_new_tokens=3,
             tokenizer=_FakeTokenizer(),
             sys_prompt=None,
             include_position_ids=include_position_ids,
@@ -129,7 +129,7 @@ class _DemoStatic(_DemoMixin, StaticDecoderOnlyRunner):
             model,
             _CONFIG,
             max_prompt_tokens=4,
-            max_gen_tokens=7,
+            context_length=7,
             tokenizer=_FakeTokenizer(),
             sys_prompt=None,
             combined_kv_io=combined_kv_io,
@@ -360,7 +360,7 @@ def test_symbolic_prefill_chunks_one_model_and_checks_context(monkeypatch):
         runner._llm_step(1, 7)
     assert len(model.calls) == 3
     # A per-call generation limit does not shrink the context.
-    runner._run([1, 2, 3, 4], max_gen_tokens=2)
+    runner._run([1, 2, 3, 4], token_limit=2)
     runner._prefill_prompt(list(range(1, 8)))
     with pytest.raises(ValueError, match="companion"):
         _DemoStatic(model, prefill_model=_FakeRunner(), prefill_size=3)
@@ -398,7 +398,7 @@ def test_liquid_symbolic_split_head_skips_intermediate_sampling():
     runner._kv_cache_len = 7
     runner._input_names = set()
     runner._batch_prefill_sizes = (1, 2)
-    runner._context_len = 7
+    runner._context_length = 7
     sampled = []
     runner.sample_next_token = lambda logits: sampled.append(logits) or 0
 
@@ -460,29 +460,57 @@ def test_ort_runner_rejects_compiled_models(tmp_path, name):
         ORTInferenceRunner(tmp_path / name)
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
-def test_qwen_cli_loads_onnx(dynamic, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "dynamic, limit_flag",
+    [
+        (False, "--context-length"),
+        (True, "--max-new-tokens"),
+    ],
+)
+def test_qwen_cli_loads_onnx(dynamic, limit_flag, monkeypatch, capsys):
     import argparse
 
     from torq.models.qwen.infer import QwenDynamic, QwenStatic, add_qwen_infer_args, infer_qwen
 
     class Runner:
-        def run(self, prompt, max_gen_tokens):
-            assert max_gen_tokens == 32
+        def run(self, prompt, token_limit):
+            assert token_limit == 32
             return prompt
 
-    def load(model_path, *, max_inp_len, max_gen_tokens, n_threads):
-        assert (model_path, max_inp_len, max_gen_tokens, n_threads) == ("model.onnx", None, 32, 2)
+    def load(model_path, *, max_inp_len, n_threads, **limits):
+        assert (model_path, max_inp_len, n_threads) == ("model.onnx", None, 2)
+        assert limits == {"max_new_tokens" if dynamic else "context_length": 32}
         return Runner()
 
     model_cls = QwenDynamic if dynamic else QwenStatic
     monkeypatch.setattr(model_cls, "from_onnx", staticmethod(load))
     parser = argparse.ArgumentParser()
     add_qwen_infer_args(parser)
-    args = ["-m", "model.onnx", "--max-gen-tokens", "32", "-j", "2", "Hello"]
+    args = ["-m", "model.onnx", limit_flag, "32", "-j", "2", "Hello"]
     if dynamic:
         args.append("--dynamic-model")
 
     infer_qwen(parser.parse_args(args))
 
     assert capsys.readouterr().out == "Hello\n"
+
+
+@pytest.mark.parametrize(
+    "flags, error",
+    [
+        ([], "positive --context-length"),
+        (["--max-new-tokens", "32"], "--max-new-tokens requires --dynamic-model"),
+        (["--dynamic-model", "--context-length", "32"], "--context-length requires a static model"),
+    ],
+)
+def test_qwen_cli_rejects_token_limits_for_the_wrong_mode(flags, error):
+    import argparse
+
+    from torq.models.qwen.infer import add_qwen_infer_args, infer_qwen
+
+    parser = argparse.ArgumentParser()
+    add_qwen_infer_args(parser)
+    args = parser.parse_args(["-m", "model.onnx", *flags, "Hello"])
+
+    with pytest.raises(ValueError, match=error):
+        infer_qwen(args)

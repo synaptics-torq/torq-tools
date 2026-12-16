@@ -17,7 +17,7 @@ from onnx import numpy_helper
 from tokenizers import Tokenizer
 from transformers import AutoConfig
 
-from . import FUNCTIONGEMMA_HF_REPO, GPTQ_HF_REPO, GPTQ_SOURCE_REPO, add_gemma3_export_args
+from . import DEFAULT_CONTEXT_LENGTH, FUNCTIONGEMMA_HF_REPO, GPTQ_HF_REPO, GPTQ_SOURCE_REPO, add_gemma3_export_args
 from ._inference import Gemma3Dynamic, Gemma3Static, sliding_attention
 from ...model_export.vocab_trimming import (
     TrimmedVocabSpec,
@@ -68,7 +68,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
         functiongemma: bool = False,
         hf_repo: str | None = None,
         hf_repo_subdir: str | os.PathLike | None = None,
-        max_gen_tokens: int = 256,
+        context_length: int = DEFAULT_CONTEXT_LENGTH,
         batch_prefill: bool = False,
         batch_prefill_sizes: tuple[int, ...] | None = None,
         models_dir: str | os.PathLike = "models",
@@ -97,7 +97,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
         self._functiongemma = functiongemma
         self._instruct_model = instruct_model or functiongemma
         self._extract_embeddings = extract_embeddings
-        self._max_gen_tokens = max_gen_tokens
+        self._context_length = context_length
         self._onnx_source_dir = validate_onnx_source_dir(
             onnx_source_dir, required_files=("tokenizer.json",)
         )
@@ -309,7 +309,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
         config = self._config
         return sliding_attention(
             getattr(config, "sliding_window", None), getattr(config, "layer_types", None),
-            getattr(config, "sliding_window_pattern", None), config.num_hidden_layers, self._max_gen_tokens,
+            getattr(config, "sliding_window_pattern", None), config.num_hidden_layers, self._context_length,
         )
 
     def graph_edit_blocks(self) -> dict[str, list[EditSpec]]:
@@ -330,7 +330,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
 
         patch = [
             *([EditSpec("ResolveAttentionReshape")] if self._symbolic_prefill else []),
-            EditSpec("PrecomputeRotaryTables", (self._max_gen_tokens,)),
+            EditSpec("PrecomputeRotaryTables", (self._context_length,)),
             EditSpec("EliminateTranspose"),
             EditSpec("CollapseReshapeChain"),
             EditSpec("CollapseGQABroadcast"),
@@ -388,7 +388,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             self._onnx_export_dtype,
             **self._editor_dump_kwargs(self._export_path_for_component(component)),
         )
-        editor.fix_io(self._max_gen_tokens, chunk_len=chunk_len)
+        editor.fix_io(self._context_length, chunk_len=chunk_len)
 
         blocks = self.graph_edit_blocks()
         # Remove redundant Cast + isNaN ops
@@ -407,7 +407,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             self._harness,
             {
                 "cur_len": cur_len,
-                "max_tokens": self._max_gen_tokens,
+                "max_tokens": self._context_length,
                 "export_dtype": self._onnx_export_dtype,
                 "chunk_len": chunk_len,
             },
@@ -441,7 +441,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
         editor.combine_kv_io_tensors([
             1,                                                              # B
             self._config.num_key_value_heads,                               # H
-            self._max_gen_tokens,                                           # L
+            self._context_length,                                           # L
             self._config.head_dim                                           # D
         ])
         editor.read_only_kv_cache(
@@ -510,7 +510,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
                 "runner_kwargs": {"tools": tools},
                 "prompts": ("What is the temperature in London?",),
                 # Prefill chunk size is independent of the complete tool prompt.
-                "max_inp_len": max(1, self._max_gen_tokens - 32),
+                "max_inp_len": max(1, self._context_length - 32),
             }
             n_iters = min(n_iters, 1)
         validate_decoder_only_onnx(
@@ -520,7 +520,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             self._export_paths["model"],
             self._onnx_dir / "model.onnx",
             static_models=self._static_models,
-            max_gen_tokens=self._max_gen_tokens,
+            context_length=self._context_length,
             instruct_model=self._instruct_model,
             repo_id=self._hf_repo,
             n_iters=n_iters,
@@ -646,7 +646,7 @@ def export_gemma3_from_args(args: argparse.Namespace):
         functiongemma=args.functiongemma,
         hf_repo=args.hf_repo,
         hf_repo_subdir=args.hf_repo_subdir,
-        max_gen_tokens=args.max_gen_tokens,
+        context_length=args.context_length,
         batch_prefill=None,
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,

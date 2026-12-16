@@ -671,7 +671,7 @@ class OnnxModelExporterBase(ABC):
                 precision = self._model_dtype
             else:
                 precision = None
-            profile = profiles.get(precision, {}).get(str(self._max_gen_tokens), {})
+            profile = profiles.get(precision, {}).get(str(self._context_length), {})
         return decoder_compile_flags(self, flags, component, compiler_path, user_flags, profile=profile)
 
     def _record_component_compile_flags(self, component_flags: dict[str, list[str]]) -> None:
@@ -716,7 +716,7 @@ class OnnxModelExporterBase(ABC):
             if comp in skip:
                 self._logger.info("(Torq-export) Skipping %s", comp)
                 continue
-            self._logger.info("(Torq-export) Exporting %s model @ '%s' to Torq...", comp, str(onnx_path))
+            self._logger.info("(Torq-export) Exporting %s @ '%s' to Torq...", comp, str(onnx_path))
             model = load_onnx_lazy(onnx_path)
             graph = gs.import_onnx(model)
             graph.name = "main"

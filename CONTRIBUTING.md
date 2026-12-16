@@ -95,9 +95,11 @@ The existing model directories use this layout:
 - `_inference.py`: runtime wrappers used for validation and demos.
 - `infer.py` or `validate.py`: user-facing inference and validation entry points.
 
+Static decoder exports default to a 2048-token context. Qwen3 defaults to 256 tokens based on the loaded source configuration. Keep explicit capacity overrides available in the CLI and Python exporters.
+
 For decoder-only models, implement `validate_onnx()` by calling `validate_decoder_only_onnx()` from `src/torq/model_export/validation.py` with the model's static and dynamic runner classes, rather than writing the prompt loop by hand. It compares the export against the unedited source ONNX and keeps the prompt set and pass/fail reporting consistent across models.
 
-Static and symbolic exports compare decode logits against the source model, teacher-forced past position 256 and past any sliding window, with `validate_long_context`. `validate_decoder_only_onnx` calls it; exporters with their own validation loop call it directly. For sliding-window models, pass `sliding_window` when the static capacity (`--max-gen-tokens`) exceeds the window defined in the model's configuration.
+Static and symbolic exports compare decode logits against the source model, teacher-forced past position 256 and past any sliding window, with `validate_long_context`. `validate_decoder_only_onnx` calls it; exporters with their own validation loop call it directly. For sliding-window models, pass `sliding_window` when the static capacity (`--context-length`) exceeds the window defined in the model's configuration.
 
 Vocabulary selection lives in `torq.model_export.vocab_trimming`: reuse `build_trimmed_vocab_spec` for tokenizer groups and required special tokens, then apply the selected original IDs through shared graph edits. Keep tokenizer-only tests in `tests/unit/model_export/` so the default suite runs them without model downloads.
 

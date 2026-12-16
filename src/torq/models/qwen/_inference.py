@@ -130,7 +130,7 @@ class QwenDynamic(QwenBase, DynamicDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         repo_id: str | None = None,
     ):
         config_path = _resolve_asset_path(
@@ -149,7 +149,7 @@ class QwenDynamic(QwenBase, DynamicDecoderOnlyRunner):
             model,
             ModelConfig.from_json_config(config_path),
             max_prompt_tokens,
-            max_gen_tokens,
+            max_new_tokens,
             _load_tokenizer(tokenizer_path),
             None,
             include_position_ids=True,
@@ -160,7 +160,7 @@ class QwenDynamic(QwenBase, DynamicDecoderOnlyRunner):
         cls,
         model_path: str | os.PathLike,
         max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         n_threads: int | None = None,
         repo_id: str | None = None,
     ) -> "QwenDynamic":
@@ -170,7 +170,7 @@ class QwenDynamic(QwenBase, DynamicDecoderOnlyRunner):
                 n_threads=n_threads,
             ),
             max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
+            max_new_tokens=max_new_tokens,
             repo_id=repo_id,
         )
 
@@ -180,7 +180,7 @@ class QwenStatic(QwenBase, StaticDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int,
-        max_gen_tokens: int,
+        context_length: int,
         repo_id: str | None = None,
         combined_kv_io: bool = True,
         lm_head: InferenceRunner | None = None,
@@ -225,7 +225,7 @@ class QwenStatic(QwenBase, StaticDecoderOnlyRunner):
             model,
             ModelConfig.from_json_config(config_path),
             max_prompt_tokens,
-            max_gen_tokens,
+            context_length,
             _load_tokenizer(tokenizer_path),
             None,
             combined_kv_io=combined_kv_io,
@@ -235,8 +235,8 @@ class QwenStatic(QwenBase, StaticDecoderOnlyRunner):
         )
 
     @classmethod
-    def from_onnx(cls, model_path: str | os.PathLike, max_gen_tokens: int, max_inp_len: int | None = None, n_threads: int | None = None, repo_id: str | None = None, combined_kv_io: bool = True) -> "QwenStatic":
+    def from_onnx(cls, model_path: str | os.PathLike, context_length: int, max_inp_len: int | None = None, n_threads: int | None = None, repo_id: str | None = None, combined_kv_io: bool = True) -> "QwenStatic":
         model_path = Path(model_path)
         lm_head_path = model_path.parent / "lm_head.onnx"
         lm_head = ORTInferenceRunner(lm_head_path, n_threads=n_threads) if lm_head_path.exists() else None
-        return cls(ORTInferenceRunner(model_path, n_threads=n_threads), max_prompt_tokens=max_inp_len, max_gen_tokens=max_gen_tokens, repo_id=repo_id, combined_kv_io=combined_kv_io, lm_head=lm_head)
+        return cls(ORTInferenceRunner(model_path, n_threads=n_threads), max_prompt_tokens=max_inp_len, context_length=context_length, repo_id=repo_id, combined_kv_io=combined_kv_io, lm_head=lm_head)

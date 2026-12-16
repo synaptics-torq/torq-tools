@@ -158,7 +158,7 @@ class LiquidDynamic(LiquidBase, DynamicDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         instruct_model: bool = False,
         repo_id: str | None = None,
         config_path: str | os.PathLike | None = None,
@@ -175,7 +175,7 @@ class LiquidDynamic(LiquidBase, DynamicDecoderOnlyRunner):
             model,
             config,
             max_prompt_tokens,
-            max_gen_tokens,
+            max_new_tokens,
             _load_tokenizer(tokenizer_path),
             DEFAULT_SYS_PROMPT if instruct_model else None,
             include_position_ids=False,
@@ -186,7 +186,7 @@ class LiquidDynamic(LiquidBase, DynamicDecoderOnlyRunner):
         cls,
         model_path: str | os.PathLike,
         max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         n_threads: int | None = None,
         instruct_model: bool = False,
         repo_id: str | None = None,
@@ -196,7 +196,7 @@ class LiquidDynamic(LiquidBase, DynamicDecoderOnlyRunner):
         return cls(
             ORTInferenceRunner(model_path, n_threads=n_threads),
             max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
+            max_new_tokens=max_new_tokens,
             instruct_model=instruct_model,
             repo_id=repo_id,
             config_path=config_path,
@@ -249,7 +249,7 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int,
-        max_gen_tokens: int,
+        context_length: int,
         instruct_model: bool = False,
         repo_id: str | None = None,
         combined_kv_io: bool = True,
@@ -274,16 +274,16 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         # from a sibling `token_embeddings.npy` if present.
         token_embeddings = self._find_token_embeddings(model.model_path)
         # The model's KV-cache + attention_mask shape is FIXED at the
-        # `max_gen_tokens` chosen at export time.  Generation can stop
-        # earlier (smaller `_max_gen_tokens`) but the tensor shapes must
+        # `context_length` chosen at export time.  Generation can stop
+        # earlier (smaller `_token_limit`) but the tensor shapes must
         # always be sized at the compiled length.
-        self._kv_cache_len = max_gen_tokens
+        self._kv_cache_len = context_length
         StaticDecoderOnlyRunner.__init__(
             self,
             model,
             config,
             max_prompt_tokens,
-            max_gen_tokens,
+            context_length,
             _load_tokenizer(tokenizer_path),
             DEFAULT_SYS_PROMPT if instruct_model else None,
             combined_kv_io=combined_kv_io,
@@ -346,7 +346,7 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
     def from_onnx(
         cls,
         model_path: str | os.PathLike,
-        max_gen_tokens: int,
+        context_length: int,
         max_inp_len: int | None = None,
         n_threads: int | None = None,
         instruct_model: bool = False,
@@ -372,7 +372,7 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         return cls(
             model,
             max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
+            context_length=context_length,
             instruct_model=instruct_model,
             repo_id=repo_id,
             combined_kv_io=combined_kv_io,
@@ -399,10 +399,10 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
                     cache[name] = self._kv_cache_zeros(name)
                 else:
                     cache[_kv_input_name(i, "key")] = np.zeros(
-                        (1, self._n_kv_heads, self._max_gen_tokens, self._head_dim), dtype=np.float32
+                        (1, self._n_kv_heads, self._token_limit, self._head_dim), dtype=np.float32
                     )
                     cache[_kv_input_name(i, "value")] = np.zeros(
-                        (1, self._n_kv_heads, self._max_gen_tokens, self._head_dim), dtype=np.float32
+                        (1, self._n_kv_heads, self._token_limit, self._head_dim), dtype=np.float32
                     )
         return cache
 

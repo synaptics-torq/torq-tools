@@ -1,6 +1,8 @@
 import argparse
 from pathlib import Path
 
+from ...utils.onnx import llm_infer_token_limit
+
 from . import add_smollm2_infer_args
 from ._inference import SmolLM2Dynamic, SmolLM2Static, _repo_id_for_size
 
@@ -23,6 +25,7 @@ def _find_local_assets(model_path: str) -> tuple[Path | None, Path | None]:
 
 
 def infer_smollm2(args: argparse.Namespace):
+    token_limit = llm_infer_token_limit(args)
     inputs = args.inputs
     model_args = {
         "model_path": args.model,
@@ -41,16 +44,14 @@ def infer_smollm2(args: argparse.Namespace):
         model_args["tokenizer_path"] = str(tok)
 
     if not args.dynamic_model:
-        if not args.max_gen_tokens:
-            raise ValueError("`--max-gen-tokens` is required for static models")
-        model_args["max_gen_tokens"] = args.max_gen_tokens
+        model_args["context_length"] = token_limit
         model_cls = SmolLM2Static
     else:
         model_cls = SmolLM2Dynamic
 
     smollm = model_cls.from_onnx(**model_args)
     for inp in inputs:
-        out = smollm.run(inp, args.max_gen_tokens)
+        out = smollm.run(inp, token_limit)
         print(out)
 
 if __name__ == "__main__":

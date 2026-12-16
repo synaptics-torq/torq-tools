@@ -76,4 +76,4 @@ The exporter produces separate components. Image preprocessing, merging image fe
 - The source vision encoder has dynamic image shapes. Use a static `--vision-res` export for Torq deployment.
 - Static vision and image-prefill compilation can take substantial time and memory. The 256-resolution vision VMFB can approach 1.77 GB; check that the generated artifacts fit the target's memory alongside runtime state.
 - Automatic end-to-end vision-language validation is not performed by this exporter. Validate image preprocessing and component integration with the deployment runner. See the [validation notes](../README.md#validation) for ONNX Runtime checks.
-- Set `--max-gen-tokens` large enough for the image tokens, text prompt and generated response.
+- Set `--context-length` large enough for the image tokens, text prompt and generated response.

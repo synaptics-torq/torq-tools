@@ -81,8 +81,8 @@ def set_batch_prefill(exporter, enabled, sizes):
         raise ValueError("batch prefill requires decoder conversion; remove --dynamic-models")
     if exporter._symbolic_prefill and getattr(exporter, "_split_model", False):
         raise ValueError("batch prefill uses one decoder; remove --split-model and use optional --split-lm-head")
-    if exporter._batch_prefill_sizes and max(exporter._batch_prefill_sizes) > exporter._max_gen_tokens:
-        raise ValueError("batch sizes cannot exceed --max-gen-tokens")
+    if exporter._batch_prefill_sizes and max(exporter._batch_prefill_sizes) > exporter._context_length:
+        raise ValueError("batch sizes cannot exceed --context-length")
 
 
 def configure_batch_prefill(exporter, args):
@@ -158,7 +158,7 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
         from .prefill_sizes import recommend
         model_path = exporter._export_paths[component]
         logging.getLogger(__name__).info("Probing batch-prefill sizes for %s", model_path.name)
-        report = recommend(model_path, context_length=exporter._max_gen_tokens,
+        report = recommend(model_path, context_length=exporter._context_length,
                            tool=_resolve_compiler(compiler_path), chip=chip, compiler_options=flags,
                            work_dir=exporter._models_dir / "prefill-probes")
         if report is None or not report.chosen:

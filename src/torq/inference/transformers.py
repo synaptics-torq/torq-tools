@@ -32,7 +32,7 @@ class DecoderOnlyRunner(ABC):
         model: InferenceRunner,
         config: DecoderOnlyConfig,
         max_prompt_tokens: int | None,
-        max_gen_tokens: int | None,
+        token_limit: int | None,
         tokenizer,
         sys_prompt: str | None,
         *,
@@ -42,11 +42,11 @@ class DecoderOnlyRunner(ABC):
         self._logger = logging.getLogger(self.__class__.__name__)
         self._model = model
         self._max_prompt_tokens = max_prompt_tokens
-        self._max_gen_tokens = max_gen_tokens
+        self._token_limit = token_limit
         self._tokenizer = tokenizer
         self._sys_prompt = sys_prompt
         self._max_total_tokens = self._calc_max_total_tokens(
-            self._max_prompt_tokens, self._max_gen_tokens
+            self._max_prompt_tokens, self._token_limit
         )
         self._max_user_tokens: int | None = None
         self._temperature = temperature
@@ -140,15 +140,15 @@ class DecoderOnlyRunner(ABC):
     def _stop_decoding(self, next_token: int, gen_tokens: list[int]) -> bool: ...
 
     @abstractmethod
-    def _run(self, input: list[int], max_gen_tokens: int | None = None) -> list[int]: ...
+    def _run(self, input: list[int], token_limit: int | None = None) -> list[int]: ...
 
     @abstractmethod
     def _tokenize_input(self, input: str, role: str | None = None) -> list[int]: ...
 
     @staticmethod
-    def _calc_max_total_tokens(max_prompt_tokens: int | None, max_gen_tokens: int | None) -> int | None:
-        if isinstance(max_prompt_tokens, (int, float)) and isinstance(max_gen_tokens, (int, float)):
-            return int(max_prompt_tokens + max_gen_tokens)
+    def _calc_max_total_tokens(max_prompt_tokens: int | None, token_limit: int | None) -> int | None:
+        if isinstance(max_prompt_tokens, (int, float)) and isinstance(token_limit, (int, float)):
+            return int(max_prompt_tokens + token_limit)
         return None
 
     def _reset_cache(self):
@@ -196,13 +196,13 @@ class DecoderOnlyRunner(ABC):
         return int(np.random.choice(keep, p=kept_probs))
 
     def _prefill_prompt(self, prompt_tokens: list[int], start_seq_len: int = 0) -> tuple[int, int]:
-        num_tokens_gen = start_seq_len
+        position = start_seq_len
         next_token: int | None = None
         for token in prompt_tokens:
-            next_token, cache = self._llm_step(token, num_tokens_gen)
-            self._update_cache(cache, num_tokens_gen)
-            num_tokens_gen += 1
-        return next_token, num_tokens_gen
+            next_token, cache = self._llm_step(token, position)
+            self._update_cache(cache, position)
+            position += 1
+        return next_token, position
 
     def _prepare_run_input_tokens(self, input: str) -> list[int]:
         return self._tokenize_input(input, "user")
@@ -210,11 +210,12 @@ class DecoderOnlyRunner(ABC):
     def _warmup_tokens(self) -> list[int]:
         return self._tokenize_input(self._sys_prompt, "system")
 
-    def run(self, input: str, max_gen_tokens: int | None = None, *, skip_special_tokens: bool = True) -> str:
+    def run(self, input: str, token_limit: int | None = None, *, skip_special_tokens: bool = True) -> str:
+        """Run with an optional static context limit or dynamic new-token limit."""
         self._reset_cache()
         inp_tokens = self._prepare_run_input_tokens(input)
         st = time.perf_counter_ns()
-        out_tokens = self._run(inp_tokens, max_gen_tokens)
+        out_tokens = self._run(inp_tokens, token_limit)
         output = self._tokenizer.decode(out_tokens, skip_special_tokens=skip_special_tokens)
         et = time.perf_counter_ns()
         self._infer_times.append(et - st)
@@ -258,7 +259,7 @@ class DynamicDecoderOnlyRunner(DecoderOnlyRunner):
         model: InferenceRunner,
         config: DecoderOnlyConfig,
         max_prompt_tokens: int | None,
-        max_gen_tokens: int | None,
+        max_new_tokens: int | None,
         tokenizer,
         sys_prompt: str | None,
         *,
@@ -271,7 +272,7 @@ class DynamicDecoderOnlyRunner(DecoderOnlyRunner):
             model,
             config,
             max_prompt_tokens,
-            max_gen_tokens,
+            max_new_tokens,
             tokenizer,
             sys_prompt,
             temperature=temperature,
@@ -304,14 +305,14 @@ class DynamicDecoderOnlyRunner(DecoderOnlyRunner):
     def _run(
         self,
         inp_tokens: list[int],
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
     ) -> list[int]:
-        self._max_gen_tokens = max_gen_tokens or self._max_gen_tokens
+        self._token_limit = max_new_tokens or self._token_limit
         inp_tokens = self._format_input_tokens(inp_tokens)
         next_token, curr_seq_len = self._prefill_prompt(inp_tokens, start_seq_len=self._warmup_len)
         gen_tokens = [next_token]
         while next_token not in self._eos_token_ids and not self._stop_decoding(next_token, gen_tokens):
-            if isinstance(self._max_gen_tokens, int) and len(gen_tokens) >= self._max_gen_tokens:
+            if isinstance(self._token_limit, int) and len(gen_tokens) >= self._token_limit:
                 self._logger.warning("Max generation tokens reached, stopping early")
                 break
             next_token, cache = self._llm_step(next_token, curr_seq_len)
@@ -328,7 +329,7 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         model: InferenceRunner,
         config: DecoderOnlyConfig,
         max_prompt_tokens: int,
-        max_gen_tokens: int,
+        context_length: int,
         tokenizer,
         sys_prompt: str | None,
         *,
@@ -356,13 +357,13 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         if self._batch_prefill_sizes and prefill_model is not None:
             raise ValueError("one-function batch prefill cannot use a companion prefill model")
         self._hidden_states_name = hidden_states_name
-        # The KV cache length; `_run` lowers `_max_gen_tokens` per call.
-        self._context_len = max_gen_tokens
+        # The KV cache capacity stays fixed when `_run` lowers `_token_limit`.
+        self._context_length = context_length
         super().__init__(
             model,
             config,
             max_prompt_tokens,
-            max_gen_tokens,
+            context_length,
             tokenizer,
             sys_prompt,
             temperature=temperature,
@@ -373,7 +374,7 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         """Zeros in the shape of the model's ``name`` cache input; time-major combined K/V if unknown."""
         shape = self._model.input_shapes.get(name)
         if shape is None:
-            shape = [1, self._max_gen_tokens, 2 * self._n_kv_heads, self._head_dim]
+            shape = [1, self._token_limit, 2 * self._n_kv_heads, self._head_dim]
         return np.zeros(shape, dtype=np.float32)
 
     def _init_cache(self) -> dict[str, np.ndarray]:
@@ -384,7 +385,7 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
             }
         return {
             f"past_key_values.{i}.{typ}": np.zeros(
-                [1, self._n_kv_heads, self._max_gen_tokens, self._head_dim],
+                [1, self._n_kv_heads, self._token_limit, self._head_dim],
                 dtype=np.float32,
             )
             for i in range(self._n_layers)
@@ -430,13 +431,13 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         return next_token, cache
 
     def _llm_step(self, token: int, curr_seq_len: int) -> tuple[int, list[np.ndarray]]:
-        if self._batch_prefill_sizes and (curr_seq_len < 0 or (self._context_len is not None and curr_seq_len >= self._context_len)):
+        if self._batch_prefill_sizes and (curr_seq_len < 0 or (self._context_length is not None and curr_seq_len >= self._context_length)):
             raise ValueError("decode exceeds the decoder context capacity")
         return self._llm_tokens_step(self._model, [token], curr_seq_len)
 
     def _prefill_prompt(self, prompt_tokens: list[int], start_seq_len: int = 0) -> tuple[int, int]:
         if self._batch_prefill_sizes:
-            if start_seq_len < 0 or (self._context_len is not None and start_seq_len + len(prompt_tokens) > self._context_len):
+            if start_seq_len < 0 or (self._context_length is not None and start_seq_len + len(prompt_tokens) > self._context_length):
                 raise ValueError("prompt exceeds the decoder context capacity")
             position, consumed, next_token = start_seq_len, 0, None
             while consumed < len(prompt_tokens):
@@ -474,16 +475,16 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
     def _run(
         self,
         inp_tokens: list[int],
-        max_gen_tokens: int | None = None,
+        token_limit: int | None = None,
     ) -> list[int]:
-        if isinstance(max_gen_tokens, int) and 0 <= max_gen_tokens < self._max_gen_tokens:
-            self._max_gen_tokens = max_gen_tokens
+        if isinstance(token_limit, int) and 0 <= token_limit < self._token_limit:
+            self._token_limit = token_limit
         inp_tokens = self._format_input_tokens(inp_tokens)
         next_token, curr_seq_len = self._prefill_prompt(inp_tokens, start_seq_len=self._warmup_len)
         gen_tokens = [next_token]
         while next_token not in self._eos_token_ids and not self._stop_decoding(next_token, gen_tokens):
-            if curr_seq_len >= self._max_gen_tokens:
-                self._logger.warning("Max generation tokens reached, stopping early")
+            if curr_seq_len >= self._token_limit:
+                self._logger.warning("Context limit reached, stopping early")
                 break
             next_token, cache = self._llm_step(next_token, curr_seq_len)
             self._update_cache(cache, curr_seq_len)

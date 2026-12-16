@@ -150,9 +150,9 @@ def test_infer_smollm2_forwards_size_and_local_assets(tmp_path, monkeypatch):
     built = {}
     original_init = SmolLM2Static.__init__
 
-    def spy_init(self, model_runner, max_prompt_tokens, max_gen_tokens, **kwargs):
+    def spy_init(self, model_runner, max_prompt_tokens, context_length, **kwargs):
         built.update(kwargs)
-        original_init(self, model_runner, max_prompt_tokens, max_gen_tokens, **kwargs)
+        original_init(self, model_runner, max_prompt_tokens, context_length, **kwargs)
 
     monkeypatch.setattr(si, "ORTInferenceRunner", _FakeORT)
     monkeypatch.setattr(si, "_load_tokenizer", lambda path: _FakeTokenizer())
@@ -166,7 +166,8 @@ def test_infer_smollm2_forwards_size_and_local_assets(tmp_path, monkeypatch):
         threads=None,
         instruct_model=False,
         dynamic_model=False,
-        max_gen_tokens=8,
+        context_length=8,
+        max_new_tokens=None,
     )
     infer_smollm2(args)
 
@@ -185,5 +186,5 @@ def test_split_head_is_discovered_next_to_transformer(tmp_path, monkeypatch):
     head.touch()
     monkeypatch.setattr(si, "ORTInferenceRunner", lambda path, **kwargs: _FakeModel(path))
     monkeypatch.setattr(si, "_load_tokenizer", lambda path: _FakeTokenizer())
-    runner = SmolLM2Static.from_onnx(model, max_gen_tokens=8, config_path=cfg, tokenizer_path=tok)
+    runner = SmolLM2Static.from_onnx(model, context_length=8, config_path=cfg, tokenizer_path=tok)
     assert runner._lm_head.model_path == head

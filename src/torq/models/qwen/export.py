@@ -54,7 +54,7 @@ class QwenModelExporter(OnnxModelExporterBase):
         *,
         hf_repo: str = DEFAULT_HF_REPO,
         hf_repo_subdir: str | os.PathLike | None = None,
-        max_gen_tokens: int = 256,
+        context_length: int | None = None,
         batch_prefill: bool = False,
         batch_prefill_sizes: tuple[int, ...] | None = None,
         models_dir: str | os.PathLike = "models",
@@ -67,7 +67,6 @@ class QwenModelExporter(OnnxModelExporterBase):
     ):
         self._hf_repo = hf_repo
         self._hf_repo_subdir = hf_repo_subdir
-        self._max_gen_tokens = max_gen_tokens
         self._onnx_source_dir = onnx_source_dir
         # Splitting the transformer always splits off the LM head as well.
         self._split_lm_head = split_lm_head or split_model
@@ -115,6 +114,10 @@ class QwenModelExporter(OnnxModelExporterBase):
                 )
             except OSError:
                 self._config = AutoConfig.from_pretrained(self._hf_repo)
+
+        if context_length is None:
+            context_length = 256 if self._config.model_type == "qwen3" else 2048
+        self._context_length = context_length
 
         super().__init__(
             "fp32",
@@ -256,11 +259,11 @@ class QwenModelExporter(OnnxModelExporterBase):
         if self._static_models:
             blocks["model.static"] = [
                 EditSpec("RemoveRedundantCasts"),
-                EditSpec("ReplaceLegacyRotaryCache", (self._max_gen_tokens,)),
+                EditSpec("ReplaceLegacyRotaryCache", (self._context_length,)),
             ]
             blocks["model.static (KV cache)"] = [
-                EditSpec("ReplaceDynamicKVCache", (ctx("cur_len"), self._max_gen_tokens, self._prefill_chunk_len)),
-                EditSpec("MaskFutureAttentionScores", (ctx("cur_len"), self._max_gen_tokens, self._onnx_export_dtype, self._prefill_chunk_len)),
+                EditSpec("ReplaceDynamicKVCache", (ctx("cur_len"), self._context_length, self._prefill_chunk_len)),
+                EditSpec("MaskFutureAttentionScores", (ctx("cur_len"), self._context_length, self._onnx_export_dtype, self._prefill_chunk_len)),
                 EditSpec("AddCurrLenInput", (ctx("cur_len"),)),
                 EditSpec("ConvertToStaticIndex", (self._prefill_chunk_len,)),
             ]
@@ -271,7 +274,7 @@ class QwenModelExporter(OnnxModelExporterBase):
             )]
         blocks["model.patch"] = [
             *([EditSpec("ResolveAttentionReshape")] if self._symbolic_prefill else []),
-            EditSpec("PrecomputeRotaryTables", (self._max_gen_tokens,)),
+            EditSpec("PrecomputeRotaryTables", (self._context_length,)),
             EditSpec("EliminateTranspose"),
             EditSpec("CollapseReshapeChain"),
             EditSpec("FoldScalarMatMul"),
@@ -307,7 +310,7 @@ class QwenModelExporter(OnnxModelExporterBase):
             **self._editor_dump_kwargs(self._export_path_for_component("model")),
         )
 
-        editor.fix_io(self._max_gen_tokens, chunk_len=self._prefill_chunk_len)
+        editor.fix_io(self._context_length, chunk_len=self._prefill_chunk_len)
         blocks = self.graph_edit_blocks()
         editor.apply_specs(blocks["model.static"], self._harness)
         graph = editor.graph
@@ -415,7 +418,7 @@ class QwenModelExporter(OnnxModelExporterBase):
                 [
                     1,
                     self._config.num_key_value_heads,
-                    self._max_gen_tokens,
+                    self._context_length,
                     head_dim,
                 ]
             )
@@ -826,7 +829,7 @@ class QwenModelExporter(OnnxModelExporterBase):
         if self._static_models:
             runner = QwenStatic.from_onnx(
                 self._export_paths["model"],
-                max_gen_tokens=self._max_gen_tokens,
+                context_length=self._context_length,
                 n_threads=n_threads,
                 repo_id=self._hf_repo,
                 combined_kv_io=True,
@@ -834,14 +837,14 @@ class QwenModelExporter(OnnxModelExporterBase):
         else:
             runner = QwenDynamic.from_onnx(
                 self._export_paths["model"],
-                max_gen_tokens=self._max_gen_tokens,
+                max_new_tokens=self._context_length,
                 n_threads=n_threads,
                 repo_id=self._hf_repo,
             )
 
         reference_runner = QwenDynamic.from_onnx(
             self._onnx_dir / "model.onnx",
-            max_gen_tokens=self._max_gen_tokens,
+            max_new_tokens=self._context_length,
             n_threads=n_threads,
             repo_id=self._hf_repo,
         )
@@ -880,7 +883,7 @@ class QwenModelExporter(OnnxModelExporterBase):
                 result,
             )
         if self._static_models:
-            validate_long_context(self._logger, runner, reference_runner, self._max_gen_tokens)
+            validate_long_context(self._logger, runner, reference_runner, self._context_length)
 
     def weight_quantize_models(self):
         """Write DQL weights for the split components using external data."""
@@ -1069,7 +1072,7 @@ def export_qwen_from_args(args: argparse.Namespace) -> None:
         static_models=not args.dynamic_models,
         hf_repo=hf_repo,
         hf_repo_subdir=args.hf_repo_subdir,
-        max_gen_tokens=args.max_gen_tokens,
+        context_length=args.context_length,
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
