@@ -90,6 +90,7 @@ def configure_batch_prefill(exporter, args):
     if any(flag.split("=", 1)[0] == "--torq-batch-sizes" for flag in getattr(args, "compile_flags", ()) or ()):
         raise ValueError("set batch sizes through --batch-prefill-sizes, not --compile-flags")
     enabled = getattr(args, "batch_prefill", False)
+    exporter._probe_batch_prefill = enabled is True
     sizes = getattr(args, "batch_prefill_sizes", None)
     if enabled is False and sizes:
         raise ValueError("--no-batch-prefill conflicts with --batch-prefill-sizes")
@@ -116,25 +117,32 @@ def configure_batch_prefill(exporter, args):
             exporter._symbolic_prefill = False
 
 
-def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_flags=()):
-    if not exporter._symbolic_prefill or component not in ("model", "decoder_model_merged"):
-        if any(flag.split("=", 1)[0] == "--torq-batch-sizes" for flag in flags):
-            raise ValueError("set batch sizes through --batch-prefill-sizes, not --compile-flags")
-        return flags
-    check_batch_prefill_compiler(compiler_path)
+def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_flags=(), *, profile=None):
     if any(flag.split("=", 1)[0] == "--torq-batch-sizes" for flag in flags):
         raise ValueError("set batch sizes through --batch-prefill-sizes, not --compile-flags")
+    if not exporter._symbolic_prefill:
+        return flags
+    target_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    target_parser.add_argument("--torq-hw", default="SL2610")
+    chip = target_parser.parse_known_args(flags)[0].torq_hw
+    if profile is None or chip.upper() != "SL2610":
+        profile = {}
+    nss_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    nss_parser.add_argument(_NSS_BUDGET_FLAG)
+    user_budget = nss_parser.parse_known_args(user_flags)[0].torq_max_nss_programs_size
+    common = profile.get("common", ())
+    if common:
+        _, flags = nss_parser.parse_known_args(flags)
+        flags.extend(common if user_budget is None else [f"{_NSS_BUDGET_FLAG}={user_budget}"])
+    if component not in ("model", "decoder_model_merged"):
+        return flags
+    check_batch_prefill_compiler(compiler_path)
     binding_flag = "--iree-scheduling-optimize-bindings"
     binding_options = [flag for flag in flags if flag.split("=", 1)[0] == binding_flag]
     if any(option not in (f"{binding_flag}=false", f"{binding_flag}=0") for option in binding_options):
         raise ValueError("symbolic decoder outputs require --iree-scheduling-optimize-bindings=false with this compiler")
-    target_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    target_parser.add_argument("--torq-hw", default="SL2610")
-    chip = target_parser.parse_known_args(flags)[0].torq_hw
-    if not any(flag.split("=", 1)[0] == _NSS_BUDGET_FLAG for flag in user_flags):
-        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        parser.add_argument(_NSS_BUDGET_FLAG)
-        _, flags = parser.parse_known_args(flags)
+    if user_budget is None and not common:
+        _, flags = nss_parser.parse_known_args(flags)
         if chip.upper() == "SL2610":
             # The compiler's default budget can run out when a decoder
             # contains several specializations of its dispatches.
@@ -142,6 +150,10 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
     flags = [flag for flag in flags if flag.split("=", 1)[0] != binding_flag]
     flags.append(f"{binding_flag}=false")
     if not exporter._batch_prefill_sizes:
+        preset = profile.get("decoder", ())
+        if preset and not getattr(exporter, "_probe_batch_prefill", False):
+            logging.getLogger(__name__).info("Using release batch-prefill flags: %s", " ".join(preset))
+            return [*flags, *preset]
         # Probe with the flags the decoder is finally compiled with.
         from .prefill_sizes import recommend
         model_path = exporter._export_paths[component]

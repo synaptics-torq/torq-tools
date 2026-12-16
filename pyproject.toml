@@ -28,7 +28,7 @@ dependencies = [
     "polygraphy==0.50.3",
     "pyyaml==6.0.3",
     "tokenizers==0.22.2",
-    "torq-compiler==2.3.0",
+    "torq-compiler==3.0.0",
     "transformers==4.57.6",
 ]
 

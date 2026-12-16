@@ -221,9 +221,9 @@ def add_decoder_args(
     if batch_prefill:
         from ..model_export.prefill import parse_prefill_sizes
         parser.add_argument("--batch-prefill", action=argparse.BooleanOptionalAction, default=None,
-                            help="Export one symbolic decoder (default: on for compilation, off for ONNX-only)")
+                            help="Export one symbolic decoder and probe sizes unless explicitly supplied")
         parser.add_argument("--batch-prefill-sizes", type=parse_prefill_sizes, default=None, metavar="S1,S2,...",
-                            help="Supported token counts; decode size 1 is included (default: probe final projections)")
+                            help="Supported token counts; decode size 1 is included (default: release sizes or automatic probing)")
 
 
 def add_llm_args(

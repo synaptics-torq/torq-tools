@@ -24,7 +24,7 @@ A normal run loads or exports source ONNX, makes the model static or prepares a 
 | `--trim-vocab` | Keep selected token groups and safety tokens; emit `token_id_lut.npy` |
 | `--trim-vocab-groups` | Groups to keep: `latin`, `punct`, `digits`, `digits-non-latin`, `other` (default: `latin punct digits`) |
 | `--split-lm-head` / `--no-split-lm-head` | Write `transformer.onnx` (hidden states) and `lm_head.onnx` (hidden states → logits) separately; enabled by default where offered |
-| `--batch-prefill` / `--no-batch-prefill` | Enable one symbolic decoder, or retain static decode; compile runs default to automatic size probing |
+| `--batch-prefill` / `--no-batch-prefill` | Probe sizes for one symbolic decoder, or retain static decode |
 | `--batch-prefill-sizes 1,N,…` | Explicit supported chunk sizes; also enables symbolic ONNX-only export |
 | `--dynamic-models` | Export dynamic CPU models; disable static-only options such as split LM head and batched prefill when required |
 | `--weight-quantization {int4,int8,none}` | Block-size-32 DequantizeLinear MatMul weight quantization; Qwen and Gemma default to INT4 |
@@ -102,11 +102,11 @@ For automatic sizing, replace `--batch-prefill-sizes 8,32` with `--batch-prefill
 
 Use `--no-batch-prefill` to export a static decoder. Use a separate `--models-dir` when keeping both builds, since static and dynamic batch-prefill builds use the same output layout. The former `--batch-prefill N` syntax is now `--batch-prefill-sizes N`. Qwen's `--split-model` is incompatible with batch prefill. `--split-lm-head` is supported.
 
-Use compiler and board runtime wheels from the same release or source revision. The compiler must list `--torq-batch-sizes` in `torq-compile --help`. Compile runs default to automatic sizing when the compiler supports the flag. Otherwise they warn and fall back to static decode. Explicit batch-prefill requests fail if the flag is unavailable. For a source build targeting the v3.0.0 workflow, set `TORQ_WHEEL_VERSION=3.0.0` when building the compiler wheel to select the v3.0.0 model flag entry.
+Use compiler and board runtime wheels from the same release or source revision. The compiler must list `--torq-batch-sizes` in `torq-compile --help`. With compiler 3.0.0, default SL2610 exports use the batch sizes recorded for matching model, precision, and context profiles. Other supported configurations probe automatically. Pass `--batch-prefill` to probe a profiled configuration again. A compiler without batch-size support warns and falls back to static decode unless batch prefill was requested explicitly.
 
 The exporter passes `--torq-batch-sizes=1,...` and `--iree-scheduling-optimize-bindings=false` to the decoder only. The latter protects dynamic state outputs on affected compiler builds. Tiling diagnostics can include rejected candidate layouts. The exporter reports each VMFB path after a successful compile and saves the effective flags for each ONNX component in `compile_flags.json`.
 
-On `--torq-hw SL2610` targets (the default), symbolic decoders reserve 32 MiB for NSS programs to cover multiple compiled sizes. Other targets use the compiler default. Use `--compile-flags --torq-max-nss-programs-size=...` to supply a budget in bytes if compilation reports insufficient NSS program space. The diagnostic reports the remaining space after earlier specializations have been allocated.
+On `--torq-hw SL2610` targets (the default), symbolic decoders reserve 32 MiB for NSS programs by default. The release profiles reserve 384 MiB for Qwen GPTQ and LFM2.5 350M FP32 at both context lengths, and for LFM2.5 350M W8A8 at 2048 tokens. Other targets use the compiler default. Use `--compile-flags --torq-max-nss-programs-size=...` to override the budget in bytes. The diagnostic reports the remaining space after earlier specializations have been allocated.
 
 The compiler stores `torq.batch_sizes` in the decoder entry point's VMFB reflection. The runner takes the largest supported chunk that fits the remaining prompt, advances position and updates its state, then decodes one token at a time.
 

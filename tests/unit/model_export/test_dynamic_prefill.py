@@ -137,6 +137,35 @@ def test_automatic_probe_uses_final_path_target_and_flags(tmp_path, monkeypatch)
     assert not any(flag.startswith("--torq-max-nss-programs-size") for flag in result)
 
 
+def test_release_profile_applies_budget_and_only_defaults_decoder_sizes(tmp_path, monkeypatch):
+    monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
+    export = SimpleNamespace(_symbolic_prefill=True, _batch_prefill_sizes=())
+    budget = "--torq-max-nss-programs-size=402653184"
+    sizes = "--torq-batch-sizes=1,4,18,126"
+    profile = {"common": [budget], "decoder": [sizes]}
+    inherited = ["--torq-max-nss-programs-size=12582912"]
+    binding = "--iree-scheduling-optimize-bindings=false"
+    assert decoder_compile_flags(export, inherited, "model", profile=profile) == [budget, binding, sizes]
+    assert decoder_compile_flags(export, [], "lm_head", profile=profile) == [budget]
+
+    export._batch_prefill_sizes = (1, 8)
+    user_flags = ["--torq-max-nss-programs-size=67108864"]
+    assert decoder_compile_flags(export, inherited + user_flags, "model", user_flags=user_flags, profile=profile) == [
+        *user_flags, binding, "--torq-batch-sizes=1,8",
+    ]
+
+    export._batch_prefill_sizes = ()
+    export._probe_batch_prefill = True
+    export._export_paths = {"model": tmp_path / "transformer.onnx"}
+    export._max_gen_tokens = 256
+    export._models_dir = tmp_path
+    monkeypatch.setattr("torq.model_export.prefill._resolve_compiler", lambda _: "compiler")
+    monkeypatch.setattr("torq.model_export.prefill_sizes.recommend", lambda *_args, **_kwargs: SimpleNamespace(chosen=(8,)))
+    assert decoder_compile_flags(export, inherited, "model", profile=profile) == [
+        budget, binding, "--torq-batch-sizes=1,8",
+    ]
+
+
 def test_qwen_quantized_stage_keeps_an_fp32_graph(tmp_path):
     pytest.importorskip("torq.lab.quantization.onnx.weights")
     import numpy as np
@@ -251,3 +280,44 @@ def test_liquid_vl_dynamic_quantization_keeps_image_prefill_unquantized(monkeypa
     monkeypatch.setattr(LiquidModelExporter, "dynamic_quantize_models", lambda self, **kwargs: kwargs["skip"])
 
     assert exporter.dynamic_quantize_models(skip=["lm_head"]) == ["lm_head", VISION, *parts]
+
+
+def _release_profile_cases():
+    from torq.models.gemma3.export import Gemma3ModelExporter, _resolve_hf_repo
+    from torq.models.liquid.export import HF_REPO_BASE, LiquidModelExporter
+    from torq.models.qwen import QWEN_MODELS
+    from torq.models.qwen.export import QwenModelExporter
+
+    models = [
+        (Gemma3ModelExporter, _resolve_hf_repo("270m", True, None, False), ("fp32", "w8a8", "gptq-int4")),
+        (Gemma3ModelExporter, _resolve_hf_repo("270m", False, None, False), ("fp32", "w8a8")),
+        (LiquidModelExporter, HF_REPO_BASE["230m"], ("fp32", "w8a8")),
+        (LiquidModelExporter, HF_REPO_BASE["350m"], ("fp32", "w8a8")),
+        (QwenModelExporter, QWEN_MODELS["qwen2.5-0.5b-instruct"]["hf_repo"], ("gptq-int4",)),
+        (QwenModelExporter, QWEN_MODELS["qwen3-0.6b"]["hf_repo"], ("gptq-int4",)),
+    ]
+    return [(cls, repo, precision, context) for cls, repo, precisions in models
+            for precision in precisions for context in (256, 2048)]
+
+
+def test_release_profiles_match_exporter_keys(monkeypatch):
+    """Each release variant finds its profile; a key typo would silently fall back to probing without the budget."""
+    import torq.model_export.onnx as onnx_export
+
+    monkeypatch.setattr(onnx_export, "get_iree_version", lambda *_: "3.0.0")
+    monkeypatch.setattr("torq.model_export.prefill.decoder_compile_flags", lambda *_args, profile, **_: profile)
+    cases = _release_profile_cases()
+    shipped = set()
+    for cls in {case[0] for case in cases}:
+        profiles = json.loads(cls.__new__(cls)._compile_flags_file().read_text())["3.0.0"]["batch_prefill"]
+        shipped |= {(cls, repo, precision, int(context)) for repo, by_precision in profiles.items()
+                    for precision, by_context in by_precision.items() for context in by_context}
+    assert shipped == set(cases)
+    for cls, repo, precision, context in cases:
+        exporter = cls.__new__(cls)
+        exporter.__dict__.update(
+            _logger=logging.getLogger(__name__), _symbolic_prefill=True, _split_lm_head=True, _hf_repo=repo,
+            _max_gen_tokens=context, _model_dtype="fp32", _dynamic_quantize=precision == "w8a8",
+            _gptq_checkpoint="gptq" if precision == "gptq-int4" else None,
+            _weight_quantization="int4" if precision == "gptq-int4" else None)
+        assert exporter._decoder_compile_flags([], "model")["decoder"], (repo, precision, context)

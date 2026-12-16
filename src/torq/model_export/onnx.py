@@ -263,7 +263,7 @@ class OnnxModelExporterBase(ABC):
             # version. Keep the model's current flags on this feature path.
             baseline = max(data, key=lambda value: tuple(map(int, re.findall(r"\d+", value))))
             self._logger.warning("Using %s model flags with development compiler %s", baseline, version)
-            return data[baseline]
+            return {key: value for key, value in data[baseline].items() if key != "batch_prefill"}
         return select_compile_flags_entry(data, version)
 
     def _model_compile_flags(
@@ -658,7 +658,21 @@ class OnnxModelExporterBase(ABC):
 
     def _decoder_compile_flags(self, flags, component, compiler_path=None, user_flags=()):
         from .prefill import decoder_compile_flags
-        return decoder_compile_flags(self, flags, component, compiler_path, user_flags)
+
+        profile = {}
+        if self._symbolic_prefill and getattr(self, "_split_lm_head", False):
+            entry = self._compile_flags_entry(compiler_path)
+            profiles = entry.get("batch_prefill", {}).get(getattr(self, "_hf_repo", None), {})
+            if self._dynamic_quantize:
+                precision = "w8a8"
+            elif getattr(self, "_gptq_checkpoint", None) is not None:
+                precision = "gptq-int4"
+            elif getattr(self, "_weight_quantization", None) is None:
+                precision = self._model_dtype
+            else:
+                precision = None
+            profile = profiles.get(precision, {}).get(str(self._max_gen_tokens), {})
+        return decoder_compile_flags(self, flags, component, compiler_path, user_flags, profile=profile)
 
     def _record_component_compile_flags(self, component_flags: dict[str, list[str]]) -> None:
         """Save the effective flags next to each ONNX file for standalone compilation."""

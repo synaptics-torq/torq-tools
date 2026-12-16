@@ -130,6 +130,8 @@ torq-export-model <model> --skip-torq
 
 The compiler converts dtypes for the standard exports: each model's validated flags in `compile_flags.json` include `--torq-convert-dtypes`. Use the original FP32 ONNX when testing exporter and sensitivity analysis changes. If the change affects Torq compilation, also run the exporter without `--skip-torq` with `torq-compiler` installed, or point the run at a compiler with `TORQ_COMPILER_PATH` / `--compiler-path`.
 
+The 3.0.0 batch-prefill profiles record the board-tested decoder sizes and compiler overrides by model, precision, and context length. Use `--batch-prefill` to re-probe after changing the graph or compiler flags. Verify the chosen sizes against VMFB reflection on the board before updating a release profile.
+
 ### Graph Edit Harness
 
 Exporters declare their default graph edits *declaratively* rather than calling editor methods imperatively. Each exporter overrides `graph_edit_blocks()` (on `OnnxModelExporterBase`) to return an ordered `dict[str, list[EditSpec]]`, where each block is a contiguous run of edits applied to one component/graph. An `EditSpec` is just an edit's registered name (its `OnnxGraphEdit` class name) plus positional constructor args. Args that are only known at export time (e.g. a `cur_len` tensor) are written as `ctx("name")` placeholders and resolved from a context mapping passed to `OnnxGraphEditor.apply_specs(specs, harness, context)`.
