@@ -196,13 +196,8 @@ class QwenModelExporter(OnnxModelExporterBase):
             / ("static" if self._static_models else "dynamic")
         )
 
-        torq_dir = (
-            self._models_dir
-            / "export"
-            / "torq"
-            / ("quantized" if self._weight_quantization else self._model_dtype)
-            / ("static" if self._static_models else "dynamic")
-        )
+        variant_dir = quantize_dir if self._weight_quantization else export_dir
+        torq_dir = variant_dir / "compiled"
 
         return onnx_dir, export_dir, quantize_dir, torq_dir
 

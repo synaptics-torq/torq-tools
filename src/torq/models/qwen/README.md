@@ -67,7 +67,7 @@ Use the `-s` value with the same architecture as `<hf-repo>`. Without `--gptq-ch
 ## Output layout
 
 ```text
-models/<hf-repo>/export/torq/quantized/static/
+models/<hf-repo>/export/onnx/quantized/static/compiled/
     transformer.vmfb
     lm_head.vmfb.trim
     token_embeddings.npy
@@ -75,7 +75,7 @@ models/<hf-repo>/export/torq/quantized/static/
     tokenizer.json, tokenizer_config.json, config.json, generation_config.json
 ```
 
-The [torq-examples](https://github.com/synaptics-torq/torq-examples) `qwen3` and `qwen2_5` demos run this directory.
+The [torq-examples](https://github.com/synaptics-torq/torq-examples) `qwen3` and `qwen2_5` demos run the compiled bundle.
 
 ## Split model
 
