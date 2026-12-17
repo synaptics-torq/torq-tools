@@ -36,7 +36,9 @@ def decoder(chunk_len=None, *, read_only=False, last_token=False):
         for role, heads in (("q", HEADS), ("key", KV_HEADS), ("value", KV_HEADS)):
             projection = op("MatMul", prefix + role, [hidden, weight(prefix + role + "_weight", (HEADS * DIM, heads * DIM))])
             projection = op("Reshape", prefix + role + "_rows", [projection, np.array([1, -1, heads, DIM], np.int64)])
-            projected[role] = op("Transpose", prefix + role + "_heads", [projection], [1, heads, sequence, DIM], perm=[0, 2, 1, 3])
+            # K/V reshapes in exported decoders can lose the input sequence symbol.
+            rows = sequence if role == "q" else chunk_len
+            projected[role] = op("Transpose", prefix + role + "_heads", [projection], [1, heads, rows, DIM], perm=[0, 2, 1, 3])
         caches = {}
         for role in ("key", "value"):
             past = gs.Variable(f"past_key_values.{i}.{role}", dtype=np.float32, shape=[1, KV_HEADS, CAPACITY, DIM])

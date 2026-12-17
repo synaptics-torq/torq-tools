@@ -1333,7 +1333,7 @@ class ReadOnlyKVCache(OnnxGraphEdit):
             self.graph.outputs = [attended if out is context_out else out for out in self.graph.outputs]
 
         # Output only the new rows, in the cache's layout.
-        new_rows = layer("Concat", "new_kv", [k_new, v_new], [1, 2 * kv, t, d], axis=1)
+        new_rows = layer("Concat", "new_kv", [k_new, v_new], [1, 2 * kv, "sequence_length" if t is None else t, d], axis=1)
         rows_out = new_rows if t is None else layer("Transpose", "present", [new_rows], [1, t, 2 * kv, d], perm=[0, 2, 1, 3])
         rows_out.name, rows_out.dtype = present.name, present.dtype or dtype
         present.name += "_blended"

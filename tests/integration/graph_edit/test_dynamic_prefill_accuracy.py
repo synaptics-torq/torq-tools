@@ -40,6 +40,9 @@ def test_symbolic_decoder_matches_static_chunks_and_sequential_decode(read_only,
     single = session(decoder(1))
     # There is exactly one input symbol, and positions/cache capacities are static.
     assert {d.dim_param for inp in model.graph.input for d in inp.type.tensor_type.shape.dim if d.dim_param} == {"sequence_length"}
+    if read_only:
+        for output in model.graph.output[1:]:
+            assert output.type.tensor_type.shape.dim[2].dim_param == "sequence_length"
     rng = np.random.default_rng(1)
     shape = (1, 2 * KV_HEADS, CAPACITY, DIM)
     initial = {inp.name: rng.standard_normal(shape).astype(np.float32) for inp in symbolic.get_inputs()[2:]}
