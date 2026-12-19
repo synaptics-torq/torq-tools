@@ -1099,6 +1099,33 @@ class ReadOnlyKVCache(OnnxGraphEdit):
             inputs=[offsets, np.array([1, 1, -1, 1], dtype=np.int64)],
             outputs=[gs.Variable(name + "_rows", dtype=dtype, shape=[1, 1, None, 1])])[0]
 
+    def _symbolic_causal_mask(self, new_rows, keep, block, dtype):
+        _, offsets = _sequence_offsets(self.graph, new_rows, "kv_new")
+        query = self.graph.layer(name="kv_new_queries", op="Unsqueeze",
+            inputs=[offsets, np.array([1], dtype=np.int64)],
+            outputs=[gs.Variable("kv_new_queries", dtype=np.int64)])[0]
+        causal = self.graph.layer(name="kv_new_causal", op="LessOrEqual", inputs=[offsets, query],
+            outputs=[gs.Variable("kv_new_causal", dtype=np.bool_)])[0]
+        mask = self.graph.layer(name="kv_new_causal_mask", op="Where", inputs=[causal, keep, block],
+            outputs=[gs.Variable("kv_new_causal_mask", dtype=dtype)])[0]
+        mask = self.graph.layer(name="kv_new_group_mask", op="Concat", attrs={"axis": 0},
+            inputs=[mask] * (self.num_heads // self.num_kv_heads),
+            outputs=[gs.Variable("kv_new_group_mask", dtype=dtype)])[0]
+        return self.graph.layer(name="kv_new_mask", op="Unsqueeze",
+            inputs=[mask, np.array([0, 1], dtype=np.int64)],
+            outputs=[gs.Variable("kv_new_mask", dtype=dtype, shape=[1, 1, None, None])])[0]
+
+    def _symbolic_window_mask(self, new_rows, rows, new_mask, block, dtype):
+        _, columns = _sequence_offsets(self.graph, new_rows, "kv_new_window")
+        query = self._row_offsets(new_rows, rows, "kv_new_window_query")
+        lower = self.graph.layer(name="kv_new_window_lower", op="Sub",
+            inputs=[query, np.array(self.sliding_window, dtype=np.int64)],
+            outputs=[gs.Variable("kv_new_window_lower", dtype=np.int64)])[0]
+        recent = self.graph.layer(name="kv_new_window_recent", op="Greater", inputs=[columns, lower],
+            outputs=[gs.Variable("kv_new_window_recent", dtype=np.bool_)])[0]
+        return self.graph.layer(name="kv_new_mask_sliding", op="Where", inputs=[recent, new_mask, block],
+            outputs=[gs.Variable("kv_new_mask_sliding", dtype=dtype)])[0]
+
     def _masks(self, position: gs.Tensor, max_len: int, rows: int, dtype, sliding: bool = False, new_rows: gs.Tensor | None = None) -> tuple[gs.Tensor, gs.Tensor | None]:
         """Past-row mask ``[1, 1, 1, L]`` and causal new-row mask ``[1, 1, rows, T]``, shared by all layers."""
         tensors = self.graph.tensors()
@@ -1121,20 +1148,7 @@ class ReadOnlyKVCache(OnnxGraphEdit):
         if self.chunk_len is None:
             new_mask = tensors.get("kv_new_mask")
             if new_mask is None:
-                _, offsets = _sequence_offsets(self.graph, new_rows, "kv_new")
-                query = self.graph.layer(name="kv_new_queries", op="Unsqueeze",
-                    inputs=[offsets, np.array([1], dtype=np.int64)],
-                    outputs=[gs.Variable("kv_new_queries", dtype=np.int64)])[0]
-                causal = self.graph.layer(name="kv_new_causal", op="LessOrEqual", inputs=[offsets, query],
-                    outputs=[gs.Variable("kv_new_causal", dtype=np.bool_)])[0]
-                mask = self.graph.layer(name="kv_new_causal_mask", op="Where", inputs=[causal, keep, block],
-                    outputs=[gs.Variable("kv_new_causal_mask", dtype=dtype)])[0]
-                mask = self.graph.layer(name="kv_new_group_mask", op="Concat", attrs={"axis": 0},
-                    inputs=[mask] * (self.num_heads // self.num_kv_heads),
-                    outputs=[gs.Variable("kv_new_group_mask", dtype=dtype)])[0]
-                new_mask = self.graph.layer(name="kv_new_mask", op="Unsqueeze",
-                    inputs=[mask, np.array([0, 1], dtype=np.int64)],
-                    outputs=[gs.Variable("kv_new_mask", dtype=dtype, shape=[1, 1, None, None])])[0]
+                new_mask = self._symbolic_causal_mask(new_rows, keep, block, dtype)
         elif self.chunk_len > 1 and (new_mask := tensors.get("kv_new_mask")) is None:
             # Query row r is chunk row r % T; it sees new rows up to its own. A float
             # constant, as torq-compile 2.3.0 miscompiles a Where over a constant boolean tensor.
@@ -1176,15 +1190,7 @@ class ReadOnlyKVCache(OnnxGraphEdit):
             if self.chunk_len is None:
                 window_mask = tensors.get("kv_new_mask_sliding")
                 if window_mask is None:
-                    _, columns = _sequence_offsets(self.graph, new_rows, "kv_new_window")
-                    query = self._row_offsets(new_rows, rows, "kv_new_window_query")
-                    lower = self.graph.layer(name="kv_new_window_lower", op="Sub",
-                        inputs=[query, np.array(self.sliding_window, dtype=np.int64)],
-                        outputs=[gs.Variable("kv_new_window_lower", dtype=np.int64)])[0]
-                    recent = self.graph.layer(name="kv_new_window_recent", op="Greater", inputs=[columns, lower],
-                        outputs=[gs.Variable("kv_new_window_recent", dtype=np.bool_)])[0]
-                    window_mask = self.graph.layer(name="kv_new_mask_sliding", op="Where", inputs=[recent, new_mask, block],
-                        outputs=[gs.Variable("kv_new_mask_sliding", dtype=dtype)])[0]
+                    window_mask = self._symbolic_window_mask(new_rows, rows, new_mask, block, dtype)
                 new_mask = window_mask
         return past_mask, new_mask
 
