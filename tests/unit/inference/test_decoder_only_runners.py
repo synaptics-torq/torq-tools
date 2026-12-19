@@ -178,6 +178,18 @@ def test_static_runner_builds_combined_and_separate_cache_shapes():
     assert len(separate._kv_cache) == 4
     assert separate._kv_cache["past_key_values.0.key"].shape == (1, 3, 7, 5)
 
+    for runner in (combined, separate):
+        assert runner.run("12", token_limit=3) == "3,3"
+        assert {name: value.shape for name, value in runner._init_cache().items()} == {
+            name: value.shape for name, value in runner._kv_cache.items()
+        }
+        assert runner.run("12") == "3,3,3,3,3,3"
+
+
+def test_dynamic_token_limit_only_applies_to_one_run():
+    runner = _DemoDynamic(_FakeRunner(), include_position_ids=True)
+    assert runner.run("12", token_limit=1) == "3"
+    assert runner.run("12") == "3,3,3"
 
 
 class _RowsRunner(_FakeRunner):

@@ -307,12 +307,12 @@ class DynamicDecoderOnlyRunner(DecoderOnlyRunner):
         inp_tokens: list[int],
         max_new_tokens: int | None = None,
     ) -> list[int]:
-        self._token_limit = max_new_tokens or self._token_limit
+        max_new_tokens = max_new_tokens or self._token_limit
         inp_tokens = self._format_input_tokens(inp_tokens)
         next_token, curr_seq_len = self._prefill_prompt(inp_tokens, start_seq_len=self._warmup_len)
         gen_tokens = [next_token]
         while next_token not in self._eos_token_ids and not self._stop_decoding(next_token, gen_tokens):
-            if isinstance(self._token_limit, int) and len(gen_tokens) >= self._token_limit:
+            if isinstance(max_new_tokens, int) and len(gen_tokens) >= max_new_tokens:
                 self._logger.warning("Max generation tokens reached, stopping early")
                 break
             next_token, cache = self._llm_step(next_token, curr_seq_len)
@@ -357,7 +357,7 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         if self._batch_prefill_sizes and prefill_model is not None:
             raise ValueError("one-function batch prefill cannot use a companion prefill model")
         self._hidden_states_name = hidden_states_name
-        # The KV cache capacity stays fixed when `_run` lowers `_token_limit`.
+        # Per-call token limits leave the KV cache capacity unchanged.
         self._context_length = context_length
         super().__init__(
             model,
@@ -374,7 +374,7 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         """Zeros in the shape of the model's ``name`` cache input; time-major combined K/V if unknown."""
         shape = self._model.input_shapes.get(name)
         if shape is None:
-            shape = [1, self._token_limit, 2 * self._n_kv_heads, self._head_dim]
+            shape = [1, self._context_length, 2 * self._n_kv_heads, self._head_dim]
         return np.zeros(shape, dtype=np.float32)
 
     def _init_cache(self) -> dict[str, np.ndarray]:
@@ -385,7 +385,7 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
             }
         return {
             f"past_key_values.{i}.{typ}": np.zeros(
-                [1, self._n_kv_heads, self._token_limit, self._head_dim],
+                [1, self._n_kv_heads, self._context_length, self._head_dim],
                 dtype=np.float32,
             )
             for i in range(self._n_layers)
@@ -477,13 +477,13 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         inp_tokens: list[int],
         token_limit: int | None = None,
     ) -> list[int]:
-        if isinstance(token_limit, int) and 0 <= token_limit < self._token_limit:
-            self._token_limit = token_limit
+        if not isinstance(token_limit, int) or token_limit < 0 or token_limit > self._token_limit:
+            token_limit = self._token_limit
         inp_tokens = self._format_input_tokens(inp_tokens)
         next_token, curr_seq_len = self._prefill_prompt(inp_tokens, start_seq_len=self._warmup_len)
         gen_tokens = [next_token]
         while next_token not in self._eos_token_ids and not self._stop_decoding(next_token, gen_tokens):
-            if curr_seq_len >= self._token_limit:
+            if curr_seq_len >= token_limit:
                 self._logger.warning("Context limit reached, stopping early")
                 break
             next_token, cache = self._llm_step(next_token, curr_seq_len)

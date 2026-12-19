@@ -275,7 +275,7 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         token_embeddings = self._find_token_embeddings(model.model_path)
         # The model's KV-cache + attention_mask shape is FIXED at the
         # `context_length` chosen at export time.  Generation can stop
-        # earlier (smaller `_token_limit`) but the tensor shapes must
+        # earlier (smaller `token_limit`) but the tensor shapes must
         # always be sized at the compiled length.
         self._kv_cache_len = context_length
         StaticDecoderOnlyRunner.__init__(
@@ -399,10 +399,10 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
                     cache[name] = self._kv_cache_zeros(name)
                 else:
                     cache[_kv_input_name(i, "key")] = np.zeros(
-                        (1, self._n_kv_heads, self._token_limit, self._head_dim), dtype=np.float32
+                        (1, self._n_kv_heads, self._context_length, self._head_dim), dtype=np.float32
                     )
                     cache[_kv_input_name(i, "value")] = np.zeros(
-                        (1, self._n_kv_heads, self._token_limit, self._head_dim), dtype=np.float32
+                        (1, self._n_kv_heads, self._context_length, self._head_dim), dtype=np.float32
                     )
         return cache
 
