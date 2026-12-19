@@ -50,7 +50,7 @@ def test_contract_rejects_unknown_rank_input():
 
 def test_decoder_flags_config_and_companion_scope(tmp_path, monkeypatch):
     monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
-    export = SimpleNamespace(_symbolic_prefill=True, _batch_prefill_sizes=(1, 3, 8),
+    export = SimpleNamespace(_decoder_component="model", _symbolic_prefill=True, _batch_prefill_sizes=(1, 3, 8),
                              _export_paths={"model": tmp_path / "transformer.onnx", "lm_head": tmp_path / "lm_head.onnx"})
     (tmp_path / "config.json").write_text('{"hidden_size": 8}')
     flags = decoder_compile_flags(export, ["--torq-convert-dtypes"], "model")
@@ -75,13 +75,13 @@ def test_decoder_flags_config_and_companion_scope(tmp_path, monkeypatch):
 
 
 def test_no_batch_prefill_skips_compiler_check():
-    export = SimpleNamespace(_static_models=True)
+    export = SimpleNamespace(_decoder_component="model", _static_models=True)
     configure_batch_prefill(export, SimpleNamespace(batch_prefill=False, batch_prefill_sizes=None, skip_torq=False))
     assert not export._symbolic_prefill
 
 
 def test_onnx_only_requires_explicit_sizes_for_batch_prefill():
-    export = SimpleNamespace(_static_models=True, _context_length=16)
+    export = SimpleNamespace(_decoder_component="model", _static_models=True, _context_length=16)
     args = SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=True)
     configure_batch_prefill(export, args)
     assert not export._symbolic_prefill
@@ -93,7 +93,7 @@ def test_onnx_only_requires_explicit_sizes_for_batch_prefill():
 
 @pytest.mark.parametrize("static, split, error", [(True, True, "one decoder"), (False, False, "decoder conversion")])
 def test_incompatible_exports_reject_explicit_sizes(static, split, error):
-    export = SimpleNamespace(_static_models=static, _split_model=split, _context_length=16)
+    export = SimpleNamespace(_static_models=static, _decoder_component=None if split else "model", _context_length=16)
     args = SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=False)
     configure_batch_prefill(export, args)
     assert not export._symbolic_prefill
@@ -103,7 +103,7 @@ def test_incompatible_exports_reject_explicit_sizes(static, split, error):
 
 
 def test_unsupported_compiler_default_falls_back_but_explicit_request_fails(tmp_path, caplog):
-    export = SimpleNamespace(_static_models=True, _context_length=16)
+    export = SimpleNamespace(_decoder_component="model", _static_models=True, _context_length=16)
     for compiler in (tmp_path / "missing", "true"):  # not runnable; runs without the flag
         args = SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=False, compiler_path=compiler)
         configure_batch_prefill(export, args)
@@ -121,11 +121,11 @@ def test_automatic_probe_uses_final_path_target_and_flags(tmp_path, monkeypatch)
 
     def recommend(path, **kwargs):
         calls.append((path, kwargs))
-        return SimpleNamespace(chosen=(3, 8))
+        return SimpleNamespace(chosen=(3, 8) if kwargs["chip"] == "SR200" else (4,))
 
     monkeypatch.setattr("torq.model_export.prefill_sizes.recommend", recommend)
     path = tmp_path / "converted.onnx"
-    export = SimpleNamespace(_static_models=True, _context_length=16,
+    export = SimpleNamespace(_decoder_component="model", _static_models=True, _context_length=16,
                              _models_dir=tmp_path, _export_paths={"model": path})
     configure_batch_prefill(export, SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=False, compiler_path=None))
     flags = ["--torq-hw=SR200", "--torq-max-nss-programs-size=12582912", "--torq-convert-dtypes"]
@@ -137,11 +137,13 @@ def test_automatic_probe_uses_final_path_target_and_flags(tmp_path, monkeypatch)
     assert calls[0][1]["compiler_options"] == result[:-1]
     assert result[-1] == "--torq-batch-sizes=1,3,8"
     assert not any(flag.startswith("--torq-max-nss-programs-size") for flag in result)
+    assert decoder_compile_flags(export, ["--torq-hw=SL2610"], "model")[-1] == "--torq-batch-sizes=1,4"
+    assert export._batch_prefill_sizes == ()
 
 
 def test_release_profile_applies_budget_and_only_defaults_decoder_sizes(monkeypatch):
     monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
-    export = SimpleNamespace(_static_models=True, _context_length=2048)
+    export = SimpleNamespace(_decoder_component="model", _static_models=True, _context_length=2048)
     args = SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=False, compiler_path=None)
     configure_batch_prefill(export, args)
     budget = "--torq-max-nss-programs-size=402653184"
@@ -310,8 +312,7 @@ def test_release_profiles_match_exporter_keys(monkeypatch):
     for cls, repo, precision, context in cases:
         exporter = cls.__new__(cls)
         exporter.__dict__.update(
-            _logger=logging.getLogger(__name__), _symbolic_prefill=True, _split_lm_head=True, _hf_repo=repo,
-            _context_length=context, _model_dtype="fp32", _dynamic_quantize=precision == "w8a8",
-            _gptq_checkpoint="gptq" if precision == "gptq-int4" else None,
-            _weight_quantization="int4" if precision == "gptq-int4" else None)
+            _logger=logging.getLogger(__name__), _symbolic_prefill=True, _prefill_profile_repo=repo,
+            _context_length=context, _model_dtype="fp32", _decoder_component="model",
+            _component_precision={"model": precision})
         assert exporter._decoder_compile_flags([], "model")["decoder"], (repo, precision, context)

@@ -20,7 +20,7 @@ class StubExporter(OnnxModelExporterBase):
         self.load_calls = 0
         super().__init__(
             "fp32", False, {}, self._root,
-            dynamic_quantize=dynamic_quantize, opt_configs={},
+            dynamic_quantize=dynamic_quantize, opt_configs={}, decoder_component="model",
             split_weights=split_weights,
         )
 

@@ -61,6 +61,7 @@ def test_qwen_weight_quantization_preserves_fp32_onnx(tmp_path, monkeypatch):
     exporter._export_dir = source
     exporter._quantize_dir = tmp_path / "quantized"
     exporter._export_paths = {"model": path}
+    exporter._component_precision = {}
     exporter._weight_quantization = "int4"
     exporter._split_model = False
     exporter._gptq_checkpoint = None
@@ -68,6 +69,7 @@ def test_qwen_weight_quantization_preserves_fp32_onnx(tmp_path, monkeypatch):
 
     exporter.weight_quantize_models()
 
+    assert exporter._component_precision["model"] == "int4"
     quantized = exporter._export_paths["model"]
     assert quantized.parent == exporter._quantize_dir
     onnx.checker.check_model(quantized, full_check=True)

@@ -150,6 +150,8 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             dynamic_quantize=dynamic_quantize,
             opt_configs={"model": opt_config},
             split_weights=split_weights,
+            decoder_component="model",
+            prefill_profile_repo=self._hf_repo if self._split_lm_head else None,
             batch_prefill=batch_prefill,
             batch_prefill_sizes=batch_prefill_sizes,
         )
@@ -576,6 +578,7 @@ class Gemma3ModelExporter(OnnxModelExporterBase):
             quantized_model_path = self._quantize_dir / model_path.name
             self._save_component_model(model, quantized_model_path)
             self._export_paths[comp] = quantized_model_path
+            self._component_precision[comp] = "gptq-int4" if self._gptq_checkpoint is not None else f"int{bits}"
         self._copy_runtime_assets(self._quantize_dir, self._export_dir)
 
 

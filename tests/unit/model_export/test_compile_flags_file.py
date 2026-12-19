@@ -61,16 +61,17 @@ def _flags_file(
     return path
 
 
-def _tiny_matmul_model() -> onnx.ModelProto:
+def _tiny_matmul_model(*, symbolic=False) -> onnx.ModelProto:
     """Small model with a MatMul so the quantize/convert stages have work."""
+    name, shape = ("inputs_embeds", [1, "sequence_length"]) if symbolic else ("x", [1])
     weight = np.ones((4, 8), dtype=np.float32)
     graph = helper.make_graph(
         [
-            helper.make_node("MatMul", ["x", "W"], ["y"]),
+            helper.make_node("MatMul", [name, "W"], ["y"]),
         ],
         "main",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 8])],
+        [helper.make_tensor_value_info(name, TensorProto.FLOAT, [*shape, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [*shape, 8])],
         [numpy_helper.from_array(weight, name="W")],
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
@@ -285,9 +286,41 @@ def test_export_torq_quantized_variant_gets_dynamic_quantize_flags(tmp_path, mon
     calls = _fake_compile(monkeypatch)
     exporter = _exporter(tmp_path, dynamic_quantize=True)
     exporter._compile_flags_file = lambda: _flags_file(tmp_path, ["--a"], ["--b"])
+    exporter.dynamic_quantize_models()
     exporter.export_torq()
 
     assert calls == [["--a", "--b"]]
+
+
+@pytest.mark.parametrize("skip, sizes", [("body", "1,4"), ("model", "1,8")])
+def test_mixed_precision_prefill_uses_declared_decoder(tmp_path, monkeypatch, skip, sizes):
+    calls = _fake_compile(monkeypatch)
+    monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
+    exporter = StubExporter(tmp_path, {"body": _tiny_matmul_model(symbolic=True), "model": _tiny_matmul_model()},
+                            dynamic_quantize=True)
+    exporter._decoder_component = "body"
+    exporter._prefill_profile_repo = "repo"
+    exporter._context_length = 256
+    exporter._symbolic_prefill = True
+    entry = {
+        "common": ["--common"],
+        "dynamic_quantize": ["--int8"],
+        "batch_prefill": {"repo": {
+            "fp32": {"256": {"decoder": ["--torq-batch-sizes=1,4"]}},
+            "w8a8": {"256": {"decoder": ["--torq-batch-sizes=1,8"]}},
+        }},
+    }
+    monkeypatch.setattr(exporter, "_compile_flags_entry", lambda *_: entry)
+    exporter.export_onnx(validate=False, cleanup=False)
+    exporter.dynamic_quantize_models(skip=[skip])
+    snapshot = json.loads((exporter._quantize_dir / COMPILE_FLAGS_FILE).read_text())
+    assert snapshot["components"][skip] == ["--common"]
+    exporter.export_torq()
+
+    decoder, other = calls
+    assert decoder[-1] == f"--torq-batch-sizes={sizes}"
+    assert ("--int8" in decoder) == (skip != "body")
+    assert other == (["--common", "--int8"] if skip == "body" else ["--common"])
 
 
 def test_export_torq_selects_flags_for_compiler_version(tmp_path, monkeypatch):
@@ -310,6 +343,7 @@ def test_export_torq_selects_flags_for_compiler_version(tmp_path, monkeypatch):
     monkeypatch.setattr(me, "get_iree_version", lambda compiler_path=None: "2.2.1")
     exporter = _exporter(tmp_path, dynamic_quantize=True)
     exporter._compile_flags_file = lambda: path
+    exporter.dynamic_quantize_models()
     exporter.export_torq()
     assert calls[-1] == ["--v221", "--b"]
 

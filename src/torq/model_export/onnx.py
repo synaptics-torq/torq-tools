@@ -107,6 +107,8 @@ class OnnxModelExporterBase(ABC):
         opt_configs: Mapping[str, ORTOptimizerConfig] | None = None,
         skip_export: list[str] | None = None,
         split_weights: bool = False,
+        decoder_component: str | None = None,
+        prefill_profile_repo: str | None = None,
         batch_prefill: bool = False,
         batch_prefill_sizes: tuple[int, ...] | None = None,
     ):
@@ -137,6 +139,9 @@ class OnnxModelExporterBase(ABC):
         self._export_dir: Path | None = None
         self._quantize_dir: Path | None = None
         self._torq_dir: Path | None = None
+        self._decoder_component = decoder_component
+        self._prefill_profile_repo = prefill_profile_repo
+        self._component_precision: dict[str, str] = {}
         self._export_paths: dict[str, Path] = {}
         self._components: dict[str, onnx.ModelProto] = {}
         self._prepared = False
@@ -481,6 +486,7 @@ class OnnxModelExporterBase(ABC):
                     else:
                         child.unlink()
         self._export_dir.mkdir(parents=True, exist_ok=True)
+        self._component_precision.clear()
         self._copy_runtime_assets(self._export_dir, self._onnx_dir)
         self._write_compile_flags_snapshot(self._export_dir)
 
@@ -510,7 +516,7 @@ class OnnxModelExporterBase(ABC):
             model = self.check_model(model)
             self._save_component_model(model, self._export_paths[comp])
             self._logger.info("(%s) Optimizing model...", comp)
-            symbolic_decoder = self._symbolic_prefill and comp in ("model", "decoder_model_merged")
+            symbolic_decoder = self._symbolic_prefill and comp == self._decoder_component
             if (opt_config := self._opt_configs.get(comp)) and not symbolic_decoder:
                 self.optimize_model(self._export_paths[comp], opt_config)
             if self._static_models:
@@ -571,7 +577,6 @@ class OnnxModelExporterBase(ABC):
         if self._quantize_dir.exists():
             shutil.rmtree(self._quantize_dir, ignore_errors=True)
         self._quantize_dir.mkdir(parents=True, exist_ok=True)
-        self._write_compile_flags_snapshot(self._quantize_dir, quantized=True)
         for comp, model_path in self._export_paths.items():
             if comp in skip:
                 self._export_paths[comp] = Path(shutil.copy2(model_path, self._quantize_dir))
@@ -613,8 +618,15 @@ class OnnxModelExporterBase(ABC):
                     "(ONNX-quantize) Saved sensitivity report (%d nodes) to '%s'", len(report), str(report_path)
                 )
             self._export_paths[comp] = quantized_model_path
+            self._component_precision[comp] = "w8a8"
             self._logger.debug("(ONNX-quantize) Update %s model path to '%s'", comp, str(quantized_model_path))
         self._copy_runtime_assets(self._quantize_dir, self._export_dir)
+        self._write_compile_flags_snapshot(self._quantize_dir, quantized="w8a8" in self._component_precision.values())
+        # Standalone compilation must also exclude INT8 flags for unchanged copies.
+        self._record_component_compile_flags({
+            comp: self._model_compile_flags(component=path.stem) + self._auto_torq_compile_extras()
+            for comp, path in self._export_paths.items() if comp in skip
+        })
 
     def _quantize_large_model(
         self,
@@ -660,17 +672,10 @@ class OnnxModelExporterBase(ABC):
         from .prefill import decoder_compile_flags
 
         profile = {}
-        if self._symbolic_prefill and getattr(self, "_split_lm_head", False):
+        if self._symbolic_prefill and self._prefill_profile_repo:
             entry = self._compile_flags_entry(compiler_path)
-            profiles = entry.get("batch_prefill", {}).get(getattr(self, "_hf_repo", None), {})
-            if self._dynamic_quantize:
-                precision = "w8a8"
-            elif getattr(self, "_gptq_checkpoint", None) is not None:
-                precision = "gptq-int4"
-            elif getattr(self, "_weight_quantization", None) is None:
-                precision = self._model_dtype
-            else:
-                precision = None
+            profiles = entry.get("batch_prefill", {}).get(self._prefill_profile_repo, {})
+            precision = self._component_precision.get(self._decoder_component, self._model_dtype)
             profile = profiles.get(precision, {}).get(str(self._context_length), {})
         return decoder_compile_flags(self, flags, component, compiler_path, user_flags, profile=profile)
 
@@ -700,12 +705,13 @@ class OnnxModelExporterBase(ABC):
         skip = skip or []
         # Model/component flags, run-derived flags, then user overrides.
         user_args = list(torq_compile_args or [])
-        quantized = self._dynamic_quantize
         extras = [] if any(arg.split("=", 1)[0] == "--torq-max-nss-programs-size" for arg in user_args) else self._auto_torq_compile_extras()
-        torq_compile_args = self._model_compile_flags(quantized=quantized, compiler_path=compiler_path) + extras + user_args
         component_flags = {
             comp: self._decoder_compile_flags(
-                self._model_compile_flags(quantized=quantized, compiler_path=compiler_path, component=Path(path).stem)
+                self._model_compile_flags(
+                    quantized=self._component_precision.get(comp) == "w8a8",
+                    compiler_path=compiler_path, component=Path(path).stem,
+                )
                 + extras + user_args, comp, compiler_path, user_args)
             for comp, path in self._export_paths.items() if comp not in skip
         }
@@ -741,7 +747,10 @@ class OnnxModelExporterBase(ABC):
             for comp, onnx_path in self._export_paths.items()
             if comp not in skip
         }
-        self._stage_compiled_assets(roots, torq_compile_args)
+        asset_flags = component_flags.get(self._decoder_component)
+        if asset_flags is None:
+            asset_flags = self._model_compile_flags(compiler_path=compiler_path) + extras + user_args
+        self._stage_compiled_assets(roots, asset_flags)
         self._name_trimmed_lm_head(
             *{Path(p).parent for c, p in self._export_paths.items() if c not in skip}
         )

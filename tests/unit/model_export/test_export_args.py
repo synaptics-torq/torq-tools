@@ -78,7 +78,7 @@ def test_batch_prefill_preflight_precedes_gptq_download(model, monkeypatch):
     parser = argparse.ArgumentParser()
     getattr(cli, f"add_{model}_export_args")(parser)
     args = parser.parse_args(["--batch-prefill-sizes", "8"])
-    exporter = argparse.Namespace(_static_models=True, _context_length=256)
+    exporter = argparse.Namespace(_static_models=True, _decoder_component="model", _context_length=256)
     monkeypatch.setattr(cli, f"{model.capitalize()}ModelExporter", lambda *args, **kwargs: exporter)
 
     def missing_compiler(*args):

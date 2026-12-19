@@ -125,6 +125,8 @@ class QwenModelExporter(OnnxModelExporterBase):
             self._config,
             Path(models_dir) / self._hf_repo,
             show_model_info=show_model_info,
+            decoder_component=None if split_model else "model",
+            prefill_profile_repo=self._hf_repo if self._split_lm_head else None,
             batch_prefill=batch_prefill,
             batch_prefill_sizes=batch_prefill_sizes,
             opt_configs={
@@ -914,6 +916,7 @@ class QwenModelExporter(OnnxModelExporterBase):
             output = self._quantize_dir / path.name
             self._save_large_external_model(model, output)
             self._export_paths[comp] = output
+            self._component_precision[comp] = "gptq-int4" if self._gptq_checkpoint is not None else f"int{bits}"
 
     def export_torq(
         self,

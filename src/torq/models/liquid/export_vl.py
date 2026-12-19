@@ -167,6 +167,8 @@ class LiquidVLModelExporter(LiquidModelExporter):
             show_model_info=show_model_info,
             dynamic_quantize=dynamic_quantize,
             split_weights=split_weights,
+            decoder_component=DECODER,
+            prefill_profile_repo=self._hf_repo if self._split_lm_head else None,
             batch_prefill=batch_prefill,
             batch_prefill_sizes=batch_prefill_sizes,
             opt_configs={},  # LFM2 custom ops break the ORT bert optimizer

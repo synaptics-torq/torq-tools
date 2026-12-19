@@ -79,7 +79,7 @@ def set_batch_prefill(exporter, enabled, sizes):
     exporter._batch_prefill_sizes = canonical_sizes(sizes) if sizes else ()
     if exporter._symbolic_prefill and not exporter._static_models:
         raise ValueError("batch prefill requires decoder conversion; remove --dynamic-models")
-    if exporter._symbolic_prefill and getattr(exporter, "_split_model", False):
+    if exporter._symbolic_prefill and exporter._decoder_component is None:
         raise ValueError("batch prefill uses one decoder; remove --split-model and use optional --split-lm-head")
     if exporter._batch_prefill_sizes and max(exporter._batch_prefill_sizes) > exporter._context_length:
         raise ValueError("batch sizes cannot exceed --context-length")
@@ -90,7 +90,7 @@ def configure_batch_prefill(exporter, args):
     if any(flag.split("=", 1)[0] == "--torq-batch-sizes" for flag in getattr(args, "compile_flags", ()) or ()):
         raise ValueError("set batch sizes through --batch-prefill-sizes, not --compile-flags")
     sizes = args.batch_prefill_sizes
-    supported = exporter._static_models and not getattr(exporter, "_split_model", False)
+    supported = exporter._static_models and exporter._decoder_component is not None
     set_batch_prefill(exporter, args.batch_prefill and supported and not args.skip_torq, sizes)
     if not exporter._symbolic_prefill or args.skip_torq or getattr(args, "view_graph_edits", False):
         return
@@ -120,7 +120,7 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
     if common:
         _, flags = nss_parser.parse_known_args(flags)
         flags.extend(common if user_budget is None else [f"{_NSS_BUDGET_FLAG}={user_budget}"])
-    if component not in ("model", "decoder_model_merged"):
+    if component != exporter._decoder_component:
         return flags
     check_batch_prefill_compiler(compiler_path)
     # Affected compiler builds need this to preserve the dynamic state outputs.
@@ -136,7 +136,8 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
             flags.append(f"{_NSS_BUDGET_FLAG}={32 * 1024 * 1024}")
     flags = [flag for flag in flags if flag.split("=", 1)[0] != binding_flag]
     flags.append(f"{binding_flag}=false")
-    if not exporter._batch_prefill_sizes:
+    sizes = exporter._batch_prefill_sizes
+    if not sizes:
         preset = profile.get("decoder", ())
         if preset:
             logging.getLogger(__name__).info("Using release batch-prefill flags: %s", " ".join(preset))
@@ -150,8 +151,8 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
                            work_dir=exporter._models_dir / "prefill-probes", exclude_lm_head=True)
         if report is None or not report.chosen:
             raise ValueError("size probing found no supported sizes; provide --batch-prefill-sizes explicitly")
-        exporter._batch_prefill_sizes = canonical_sizes(report.chosen)
-    sizes = ",".join(map(str, exporter._batch_prefill_sizes))
+        sizes = canonical_sizes(report.chosen)
+    sizes = ",".join(map(str, sizes))
     logging.getLogger(__name__).info("Compiling batch-prefill sizes %s", sizes)
     return [*flags, f"--torq-batch-sizes={sizes}"]
 
