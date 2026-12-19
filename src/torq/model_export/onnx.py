@@ -51,10 +51,7 @@ __all__ = [
     "OnnxModelExporterBase",
 ]
 
-# 384 MiB of NSS program space: a 16-layer batched prefill (64 tokens) emits
-# ~10.2 MB of programs vs the compiler's 8 MB default, and a 26-layer prefill
-# (gemma3-1b) or the VL vision / image-decoder builds (~195-205 MB) need more
-# still. Harmless for components that fit.
+# NSS budget for large sets of compiled programs.
 TORQ_MAX_NSS_PROGRAMS_SIZE = "402653184"
 
 FP_EXPORT_DTYPE_MAPPING: Final[dict] = {
@@ -107,10 +104,6 @@ class OnnxModelExporterBase(ABC):
         opt_configs: Mapping[str, ORTOptimizerConfig] | None = None,
         skip_export: list[str] | None = None,
         split_weights: bool = False,
-        decoder_component: str | None = None,
-        prefill_profile_repo: str | None = None,
-        batch_prefill: bool = False,
-        batch_prefill_sizes: tuple[int, ...] | None = None,
     ):
         self._logger = logging.getLogger(self.__class__.__name__)
 
@@ -121,7 +114,7 @@ class OnnxModelExporterBase(ABC):
         self._static_models = static_models
         self._show_model_info = show_model_info
         self._dynamic_quantize = dynamic_quantize
-        self._opt_configs = opt_configs
+        self._opt_configs = opt_configs or {}
         if model_dtype == "bf16":
             raise ValueError("Use FP32 source ONNX and --torq-convert-dtypes at compile time for BF16")
         self._onnx_export_dtype = FP_EXPORT_DTYPE_MAPPING.get(model_dtype, onnx.TensorProto.FLOAT)
@@ -139,18 +132,10 @@ class OnnxModelExporterBase(ABC):
         self._export_dir: Path | None = None
         self._quantize_dir: Path | None = None
         self._torq_dir: Path | None = None
-        self._decoder_component = decoder_component
-        self._prefill_profile_repo = prefill_profile_repo
         self._component_precision: dict[str, str] = {}
         self._export_paths: dict[str, Path] = {}
         self._components: dict[str, onnx.ModelProto] = {}
         self._prepared = False
-        from .prefill import set_batch_prefill
-        set_batch_prefill(self, batch_prefill, batch_prefill_sizes)
-
-    @property
-    def _prefill_chunk_len(self):
-        return None if self._symbolic_prefill else 1
 
     def _prepare(self) -> None:
         """Resolve the export directories and load the source ONNX.
@@ -239,20 +224,6 @@ class OnnxModelExporterBase(ABC):
         for root in sorted(roots):
             self._copy_runtime_assets(self._torq_dir, root)
 
-    def _name_trimmed_lm_head(self, *src_dirs: str | os.PathLike) -> None:
-        """Rename ``lm_head.vmfb`` in ``self._torq_dir`` to ``lm_head.vmfb.trim``
-        when the vocabulary is trimmed (a ``token_id_lut.npy`` in the torq dir or
-        in one of ``src_dirs``), the name the Synaptics model repos use for a
-        trimmed-vocabulary LM head.
-        """
-        lm_head = Path(self._torq_dir) / "lm_head.vmfb"
-        dirs = [Path(self._torq_dir), *(Path(d) for d in src_dirs)]
-        if not lm_head.exists() or not any((d / "token_id_lut.npy").exists() for d in dirs):
-            return
-        trimmed = lm_head.with_name("lm_head.vmfb.trim")
-        os.replace(lm_head, trimmed)
-        self._logger.info("(Torq-export) Trimmed-vocabulary LM head: '%s'", trimmed)
-
     def _compile_flags_file(self) -> Path:
         """Location of this model's validated torq-compile flag set: the
         ``compile_flags.json`` shipped in the exporter's package, next to the
@@ -263,24 +234,13 @@ class OnnxModelExporterBase(ABC):
     def _compile_flags_entry(self, compiler_path=None):
         data = read_compile_flags_file(self._compile_flags_file())
         version = get_iree_version(compiler_path)
-        if self._symbolic_prefill and version and "dev" in version and version not in data and data:
-            # Supported branch wheels carry a 0.dev0 timestamp, not a release
-            # version. Keep the model's current flags on this feature path.
-            baseline = max(data, key=lambda value: tuple(map(int, re.findall(r"\d+", value))))
-            self._logger.warning("Using %s model flags with development compiler %s", baseline, version)
-            return {key: value for key, value in data[baseline].items() if key != "batch_prefill"}
+        return self._select_compile_flags_entry(data, version)
+
+    def _select_compile_flags_entry(self, data, version):
         return select_compile_flags_entry(data, version)
 
-    def _model_compile_flags(
-        self,
-        *,
-        quantized: bool = False,
-        compiler_path: str | os.PathLike | None = None,
-        component: str | None = None,
-    ) -> list[str]:
-        """The validated torq-compile flag set for this model, if the exporter's
-        package ships a ``compile_flags.json``"""
-        entry = self._compile_flags_entry(compiler_path)
+    @staticmethod
+    def _model_compile_flags(entry, *, quantized=False, component=None) -> list[str]:
         groups = ["common", "dynamic_quantize"] if quantized else ["common"]
         if component:
             groups.append(component)
@@ -292,7 +252,8 @@ class OnnxModelExporterBase(ABC):
 
     def _write_compile_flags_snapshot(self, variant_dir: str | os.PathLike, *, quantized: bool = False) -> None:
         """Record the auto-applied torq-compile flags in the variant dir. """
-        flags = self._model_compile_flags(quantized=quantized) + self._auto_torq_compile_extras()
+        entry = self._compile_flags_entry()
+        flags = self._model_compile_flags(entry, quantized=quantized) + self._auto_torq_compile_extras()
         if not flags:
             return
         path = Path(variant_dir) / COMPILE_FLAGS_FILE
@@ -385,15 +346,14 @@ class OnnxModelExporterBase(ABC):
     @abstractmethod
     def validate_onnx(self, n_iters: int = 5): ...
 
-    def _allows_dynamic_shapes(self, component: str) -> bool:
-        """Whether ``component`` is *intentionally* exported with dynamic shapes.
+    def _optimizer_config(self, component: str) -> ORTOptimizerConfig | None:
+        return self._opt_configs.get(component)
 
-        A static export normally hard-fails on any leftover dynamic dim, but a
-        multi-component model can legitimately ship a dynamic component that is
-        never chip-compiled (e.g. an ORT/host-side subgraph). Override to exempt
-        those from the static-shape verification.
-        """
-        return False
+    def _verify_component_shapes(self, component: str, model: onnx.ModelProto) -> None:
+        self._logger.info("(%s) Verifying static shapes...", component)
+        dynamic_shapes = check_dynamic_shapes(model)
+        if dynamic_shapes:
+            raise ValueError(f"Model '{component}' still has dynamic shapes: {json.dumps(dynamic_shapes)}")
 
     def _export_path_for_component(self, component: str) -> Path:
         return self._export_dir / f"{component}.onnx"
@@ -515,29 +475,16 @@ class OnnxModelExporterBase(ABC):
             self._logger.info("(%s) Checking model...", comp)
             model = self.check_model(model)
             self._save_component_model(model, self._export_paths[comp])
-            self._logger.info("(%s) Optimizing model...", comp)
-            symbolic_decoder = self._symbolic_prefill and comp == self._decoder_component
-            if (opt_config := self._opt_configs.get(comp)) and not symbolic_decoder:
+            if opt_config := self._optimizer_config(comp):
+                self._logger.info("(%s) Optimizing model...", comp)
                 self.optimize_model(self._export_paths[comp], opt_config)
             if self._static_models:
                 self._logger.info("(%s) Applying post-static conversion patches...", comp)
                 self.apply_post_static_patches(self._export_paths[comp], comp)
             self.check_model(load_onnx_lazy(self._export_paths[comp]))
-            if self._static_models and self._allows_dynamic_shapes(comp):
-                self._logger.info(
-                    "(%s) Skipping static-shape verification (component is "
-                    "exported dynamic by design)", comp
-                )
-            elif symbolic_decoder:
-                from .prefill import validate_symbolic_decoder
-                validate_symbolic_decoder(load_onnx_lazy(self._export_paths[comp]))
-            elif self._static_models:
-                self._logger.info("(%s) Verifying static shapes...", comp)
-                dynamic_shapes = check_dynamic_shapes(load_onnx_lazy(self._export_paths[comp]))
-                if dynamic_shapes:
-                    raise ValueError(
-                        f"Model '{comp}' still has dynamic shapes: {json.dumps(dynamic_shapes)}"
-                    )
+            if self._static_models:
+                # Check the saved annotations even if check_model rewrites them in memory.
+                self._verify_component_shapes(comp, load_onnx_lazy(self._export_paths[comp]))
             if self._show_model_info:
                 print(f"\n\nInfo for model '{self._export_paths[comp]}':")
                 print_onnx_model_inputs_outputs_info(self._export_paths[comp])
@@ -624,7 +571,7 @@ class OnnxModelExporterBase(ABC):
         self._write_compile_flags_snapshot(self._quantize_dir, quantized="w8a8" in self._component_precision.values())
         # Standalone compilation must also exclude INT8 flags for unchanged copies.
         self._record_component_compile_flags({
-            comp: self._model_compile_flags(component=path.stem) + self._auto_torq_compile_extras()
+            comp: self._model_compile_flags(self._compile_flags_entry(), component=path.stem) + self._auto_torq_compile_extras()
             for comp, path in self._export_paths.items() if comp in skip
         })
 
@@ -668,16 +615,21 @@ class OnnxModelExporterBase(ABC):
         # result orphans the intermediate external data.
         quantized_model_path.with_name(quantized_model_path.name + ".data").unlink(missing_ok=True)
 
-    def _decoder_compile_flags(self, flags, component, compiler_path=None, user_flags=()):
-        from .prefill import decoder_compile_flags
-
-        profile = {}
-        if self._symbolic_prefill and self._prefill_profile_repo:
-            entry = self._compile_flags_entry(compiler_path)
-            profiles = entry.get("batch_prefill", {}).get(self._prefill_profile_repo, {})
-            precision = self._component_precision.get(self._decoder_component, self._model_dtype)
-            profile = profiles.get(precision, {}).get(str(self._context_length), {})
-        return decoder_compile_flags(self, flags, component, compiler_path, user_flags, profile=profile)
+    def _compile_flags(
+        self, components: dict[str, str], entry: dict, compiler_path: str | Path | None, user_flags: list[str],
+    ) -> tuple[dict[str, list[str]], list[str]]:
+        """Resolve flags by component key and the shared defaults for runtime assets."""
+        extras = self._auto_torq_compile_extras()
+        if any(arg.split("=", 1)[0] == "--torq-max-nss-programs-size" for arg in user_flags):
+            extras = []
+        overrides = extras + user_flags
+        flags = {
+            comp: self._model_compile_flags(
+                entry, quantized=self._component_precision.get(comp) == "w8a8", component=name,
+            ) + overrides
+            for comp, name in components.items()
+        }
+        return flags, self._model_compile_flags(entry) + overrides
 
     def _record_component_compile_flags(self, component_flags: dict[str, list[str]]) -> None:
         """Save the effective flags next to each ONNX file for standalone compilation."""
@@ -703,18 +655,10 @@ class OnnxModelExporterBase(ABC):
         self._prepare()
         self._torq_dir = Path(torq_export_dir or self._torq_dir)
         skip = skip or []
-        # Model/component flags, run-derived flags, then user overrides.
-        user_args = list(torq_compile_args or [])
-        extras = [] if any(arg.split("=", 1)[0] == "--torq-max-nss-programs-size" for arg in user_args) else self._auto_torq_compile_extras()
-        component_flags = {
-            comp: self._decoder_compile_flags(
-                self._model_compile_flags(
-                    quantized=self._component_precision.get(comp) == "w8a8",
-                    compiler_path=compiler_path, component=Path(path).stem,
-                )
-                + extras + user_args, comp, compiler_path, user_args)
-            for comp, path in self._export_paths.items() if comp not in skip
-        }
+        components = {comp: path.stem for comp, path in self._export_paths.items() if comp not in skip}
+        component_flags, asset_flags = self._compile_flags(
+            components, self._compile_flags_entry(compiler_path), compiler_path, list(torq_compile_args or [])
+        )
         if self._torq_dir.exists():
             shutil.rmtree(self._torq_dir, ignore_errors=True)
         self._torq_dir.mkdir(parents=True, exist_ok=True)
@@ -742,16 +686,5 @@ class OnnxModelExporterBase(ABC):
                 compiler_path=compiler_path,
             )
             self._logger.info("(Torq-export) Successfully exported '%s/%s.vmfb'", str(self._torq_dir), onnx_path.stem)
-        roots = {
-            Path(onnx_path).parent
-            for comp, onnx_path in self._export_paths.items()
-            if comp not in skip
-        }
-        asset_flags = component_flags.get(self._decoder_component)
-        if asset_flags is None:
-            asset_flags = self._model_compile_flags(compiler_path=compiler_path) + extras + user_args
-        self._stage_compiled_assets(roots, asset_flags)
-        self._name_trimmed_lm_head(
-            *{Path(p).parent for c, p in self._export_paths.items() if c not in skip}
-        )
+        self._stage_compiled_assets({self._export_paths[comp].parent for comp in components}, asset_flags)
         self._record_component_compile_flags(component_flags)

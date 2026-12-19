@@ -46,10 +46,8 @@ from .export import (
 )
 from ._graph import LiquidOnnxGraphEditor
 from ...graph_edit.harness import GraphEditHarness, render_graph_edit_plan
-from ...model_export.onnx import (
-    OnnxModelExporterBase,
-    TORQ_MAX_NSS_PROGRAMS_SIZE,
-)
+from ...model_export.decoder import DecoderModelExporterBase
+from ...model_export.onnx import TORQ_MAX_NSS_PROGRAMS_SIZE
 
 
 # Component keys — match the source ONNX filenames so the base exporter writes
@@ -110,7 +108,6 @@ class LiquidVLModelExporter(LiquidModelExporter):
         self._extract_embeddings = False
         # The VL demo engine writes whole caches back, and the image prefill chain shares them.
         self._read_only_kv_cache = False
-        self._context_length = context_length
         # --split-lm-head (gemma3-style, as in LiquidModelExporter) turns the
         # decode model and, when exported, the batch-prefill model into
         # bodies (lm_head dropped, last_hidden_states output) + emits a
@@ -156,9 +153,8 @@ class LiquidVLModelExporter(LiquidModelExporter):
         )
 
         # Skip the LFM2.5 __init__ (it hard-codes the single-model 350m config
-        # download); go straight to the generic base, which calls our
-        # _setup_dirs / _load_onnx overrides.
-        OnnxModelExporterBase.__init__(
+        # download); initialize the decoder base directly.
+        DecoderModelExporterBase.__init__(
             self,
             "fp32",
             static_models,
@@ -168,6 +164,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
             dynamic_quantize=dynamic_quantize,
             split_weights=split_weights,
             decoder_component=DECODER,
+            context_length=context_length,
             prefill_profile_repo=self._hf_repo if self._split_lm_head else None,
             batch_prefill=batch_prefill,
             batch_prefill_sizes=batch_prefill_sizes,
@@ -311,17 +308,6 @@ class LiquidVLModelExporter(LiquidModelExporter):
         )
 
     # -------------------------------------------------------------------- load
-    def _export_path_for_component(self, component: str) -> Path:
-        if getattr(self, "_split_lm_head", False):
-            # gemma3/base filenames for the split topology: the body is
-            # transformer.onnx (not the fused decoder_model_merged.onnx).
-            filenames = {
-                DECODER: "transformer.onnx",
-            }
-            if component in filenames:
-                return self._export_dir / filenames[component]
-        return super()._export_path_for_component(component)
-
     def _load_onnx(self) -> dict[str, onnx.ModelProto]:
         vision_path = self._onnx_dir / f"{VISION}.onnx"
         if self._vision_res and not vision_path.exists():
@@ -509,7 +495,7 @@ class LiquidVLModelExporter(LiquidModelExporter):
             self._dynamic_decoder = copy.deepcopy(dynamic)
         self._components[DECODER] = self._make_model_static(self._components[DECODER], chunk_len=self._prefill_chunk_len)
 
-    def _allows_dynamic_shapes(self, component: str) -> bool:
+    def _verify_component_shapes(self, component: str, model: onnx.ModelProto) -> None:
         """The SigLIP tower keeps its dynamic ``num_patches`` / ``spatial_shapes``.
 
         It is exported for the host (`Resize`/`ScatterND` over a dynamic patch
@@ -525,7 +511,8 @@ class LiquidVLModelExporter(LiquidModelExporter):
         graph to be compiled as-is, and anything heading for the chip has to
         satisfy the static-shape check.
         """
-        return component == VISION and not self._compile_vision
+        if component != VISION or self._compile_vision:
+            super()._verify_component_shapes(component, model)
 
     def apply_post_static_patches(self, model_path: str | os.PathLike, component: str):
         if component != DECODER:
@@ -805,8 +792,7 @@ def export_liquid_vl_from_args(args: argparse.Namespace):
         vision_res=args.vision_res,
         image_decoder_parts=args.image_decoder_parts,
     )
-    from ...model_export.prefill import configure_batch_prefill
-    configure_batch_prefill(exporter, args)
+    exporter.configure_batch_prefill(args)
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))

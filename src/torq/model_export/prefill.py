@@ -4,7 +4,6 @@
 """One symbolic decoder, specialized by the compiler for supported token counts."""
 
 import argparse
-import logging
 import subprocess
 
 import onnx
@@ -14,7 +13,6 @@ from ..utils.compile import _resolve_compiler
 
 
 SEQUENCE_DIM = "sequence_length"
-_NSS_BUDGET_FLAG = "--torq-max-nss-programs-size"
 
 
 def parse_prefill_sizes(value):
@@ -69,92 +67,6 @@ def validate_symbolic_decoder(model):
             raise ValueError(f"input '{inp.name}' has an invalid static dimension")
     if not found:
         raise ValueError("decoder needs a token or embedding input sized by sequence_length")
-
-
-def set_batch_prefill(exporter, enabled, sizes):
-    """Select one symbolic decoder and its explicit sizes (none: use a profile or probe at compile time)."""
-    if enabled is not None and type(enabled) is not bool:
-        raise ValueError("batch_prefill is boolean; use batch_prefill_sizes for token counts")
-    exporter._symbolic_prefill = bool(enabled or sizes)
-    exporter._batch_prefill_sizes = canonical_sizes(sizes) if sizes else ()
-    if exporter._symbolic_prefill and not exporter._static_models:
-        raise ValueError("batch prefill requires decoder conversion; remove --dynamic-models")
-    if exporter._symbolic_prefill and exporter._decoder_component is None:
-        raise ValueError("batch prefill uses one decoder; remove --split-model and use optional --split-lm-head")
-    if exporter._batch_prefill_sizes and max(exporter._batch_prefill_sizes) > exporter._context_length:
-        raise ValueError("batch sizes cannot exceed --context-length")
-
-
-def configure_batch_prefill(exporter, args):
-    """Resolve CLI defaults before any export directory is modified."""
-    if any(flag.split("=", 1)[0] == "--torq-batch-sizes" for flag in getattr(args, "compile_flags", ()) or ()):
-        raise ValueError("set batch sizes through --batch-prefill-sizes, not --compile-flags")
-    sizes = args.batch_prefill_sizes
-    supported = exporter._static_models and exporter._decoder_component is not None
-    set_batch_prefill(exporter, args.batch_prefill and supported and not args.skip_torq, sizes)
-    if not exporter._symbolic_prefill or args.skip_torq or getattr(args, "view_graph_edits", False):
-        return
-    try:
-        check_batch_prefill_compiler(args.compiler_path)
-    except ValueError as error:
-        if sizes:
-            raise
-        logging.getLogger(__name__).warning("Batch prefill is disabled: %s", error)
-        exporter._symbolic_prefill = False
-
-
-def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_flags=(), *, profile=None):
-    if any(flag.split("=", 1)[0] == "--torq-batch-sizes" for flag in flags):
-        raise ValueError("set batch sizes through --batch-prefill-sizes, not --compile-flags")
-    if not exporter._symbolic_prefill:
-        return flags
-    target_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    target_parser.add_argument("--torq-hw", default="SL2610")
-    chip = target_parser.parse_known_args(flags)[0].torq_hw
-    if profile is None or chip.upper() != "SL2610":
-        profile = {}
-    nss_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    nss_parser.add_argument(_NSS_BUDGET_FLAG)
-    user_budget = nss_parser.parse_known_args(user_flags)[0].torq_max_nss_programs_size
-    common = profile.get("common", ())
-    if common:
-        _, flags = nss_parser.parse_known_args(flags)
-        flags.extend(common if user_budget is None else [f"{_NSS_BUDGET_FLAG}={user_budget}"])
-    if component != exporter._decoder_component:
-        return flags
-    check_batch_prefill_compiler(compiler_path)
-    # Affected compiler builds need this to preserve the dynamic state outputs.
-    binding_flag = "--iree-scheduling-optimize-bindings"
-    binding_options = [flag for flag in flags if flag.split("=", 1)[0] == binding_flag]
-    if any(option not in (f"{binding_flag}=false", f"{binding_flag}=0") for option in binding_options):
-        raise ValueError("symbolic decoder outputs require --iree-scheduling-optimize-bindings=false with this compiler")
-    if user_budget is None and not common:
-        _, flags = nss_parser.parse_known_args(flags)
-        if chip.upper() == "SL2610":
-            # The compiler's default budget can run out when a decoder
-            # contains several specializations of its dispatches.
-            flags.append(f"{_NSS_BUDGET_FLAG}={32 * 1024 * 1024}")
-    flags = [flag for flag in flags if flag.split("=", 1)[0] != binding_flag]
-    flags.append(f"{binding_flag}=false")
-    sizes = exporter._batch_prefill_sizes
-    if not sizes:
-        preset = profile.get("decoder", ())
-        if preset:
-            logging.getLogger(__name__).info("Using release batch-prefill flags: %s", " ".join(preset))
-            return [*flags, *preset]
-        # Probe with the flags the decoder is finally compiled with.
-        from .prefill_sizes import recommend
-        model_path = exporter._export_paths[component]
-        logging.getLogger(__name__).info("Probing batch-prefill sizes for %s", model_path.name)
-        report = recommend(model_path, context_length=exporter._context_length,
-                           tool=_resolve_compiler(compiler_path), chip=chip, compiler_options=flags,
-                           work_dir=exporter._models_dir / "prefill-probes", exclude_lm_head=True)
-        if report is None or not report.chosen:
-            raise ValueError("size probing found no supported sizes; provide --batch-prefill-sizes explicitly")
-        sizes = canonical_sizes(report.chosen)
-    sizes = ",".join(map(str, sizes))
-    logging.getLogger(__name__).info("Compiling batch-prefill sizes %s", sizes)
-    return [*flags, f"--torq-batch-sizes={sizes}"]
 
 
 def _tensor_context_cache():

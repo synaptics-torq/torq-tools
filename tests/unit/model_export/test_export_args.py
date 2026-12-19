@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from support.model_export import StubDecoderExporter
 from torq.utils.onnx import add_decoder_args, add_onnx_args
 
 
@@ -73,12 +74,12 @@ def test_qwen_export_context_follows_source_config(flags, expected, monkeypatch,
 
 
 @pytest.mark.parametrize("model", ["gemma3", "qwen"])
-def test_batch_prefill_preflight_precedes_gptq_download(model, monkeypatch):
+def test_batch_prefill_preflight_precedes_gptq_download(model, tmp_path, monkeypatch):
     cli = import_module(f"torq.models.{model}.export")
     parser = argparse.ArgumentParser()
     getattr(cli, f"add_{model}_export_args")(parser)
     args = parser.parse_args(["--batch-prefill-sizes", "8"])
-    exporter = argparse.Namespace(_static_models=True, _decoder_component="model", _context_length=256)
+    exporter = StubDecoderExporter(tmp_path, {})
     monkeypatch.setattr(cli, f"{model.capitalize()}ModelExporter", lambda *args, **kwargs: exporter)
 
     def missing_compiler(*args):

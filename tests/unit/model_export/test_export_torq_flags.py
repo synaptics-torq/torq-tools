@@ -13,14 +13,15 @@ import pytest
 
 import torq.model_export.onnx as me
 from torq.utils import compile as tc
-from support.model_export import StubExporter
+from support.model_export import StubDecoderExporter, StubExporter
 
 pytestmark = pytest.mark.unit
 
 
-def _tiny_model() -> onnx.ModelProto:
-    inp = gs.Variable("x", dtype=np.float32, shape=[2])
-    out = gs.Variable("y", dtype=np.float32, shape=[2])
+def _tiny_model(*, symbolic=False) -> onnx.ModelProto:
+    shape = [1, "sequence_length", 2] if symbolic else [2]
+    inp = gs.Variable("inputs_embeds" if symbolic else "x", dtype=np.float32, shape=shape)
+    out = gs.Variable("y", dtype=np.float32, shape=shape)
     graph = gs.Graph(
         nodes=[gs.Node("Identity", "id", inputs=[inp], outputs=[out])],
         inputs=[inp],
@@ -80,11 +81,48 @@ def test_existing_nss_flag_is_not_duplicated(tmp_path, monkeypatch):
     assert calls == [["--torq-max-nss-programs-size", "999"]]
 
 
+def test_encoder_export_keeps_generic_component_behavior(tmp_path, monkeypatch):
+    calls = _fake_compile(monkeypatch)
+    exporter = StubExporter(tmp_path, {"model": _tiny_model()}, static_models=True)
+    exporter.export_onnx(validate=False, cleanup=False)
+    exporter.export_torq(torq_compile_args=["--user"])
+    assert calls == [["--user"]]
+    assert not hasattr(exporter, "_decoder_component")
+    assert not hasattr(exporter, "configure_batch_prefill")
+
+
+def test_symbolic_decoder_does_not_exempt_encoder(tmp_path, monkeypatch):
+    components = {"decoder": _tiny_model(symbolic=True), "encoder": _tiny_model(symbolic=True)}
+    exporter = StubDecoderExporter(
+        tmp_path, components, decoder_component="decoder", batch_prefill=True,
+        opt_configs=dict.fromkeys(components, me.ORTOptimizerConfig(1, 2)),
+    )
+    optimized = []
+    monkeypatch.setattr(exporter, "optimize_model", lambda path, config: optimized.append(path.stem))
+    with pytest.raises(ValueError, match="encoder.*dynamic shapes"):
+        exporter.export_onnx(validate=False, cleanup=False)
+    assert optimized == ["encoder"]
+
+
+@pytest.mark.parametrize("decoder", [True, False])
+def test_only_decoder_exports_rename_trimmed_heads(tmp_path, decoder):
+    exporter = (StubDecoderExporter if decoder else StubExporter)(tmp_path, {})
+    exporter._prepare()
+    exporter._torq_dir.mkdir(parents=True)
+    head = exporter._torq_dir / "lm_head.vmfb"
+    head.touch()
+    (exporter._torq_dir / "token_id_lut.npy").touch()
+    exporter._stage_compiled_assets(set(), [])
+    assert head.exists() != decoder
+    assert head.with_suffix(".vmfb.trim").exists() == decoder
+
+
 def test_symbolic_decoder_replaces_run_derived_nss_budget(tmp_path, monkeypatch):
     calls = _fake_compile(monkeypatch)
     monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
-    exporter = _exporter(tmp_path, ["--torq-max-nss-programs-size", "402653184"])
-    exporter._symbolic_prefill, exporter._batch_prefill_sizes = True, (1, 4)
+    exporter = StubDecoderExporter(tmp_path, {"model": _tiny_model(symbolic=True)}, batch_prefill_sizes=(1, 4))
+    exporter.export_onnx(validate=False, cleanup=False)
+    exporter._auto_torq_compile_extras = lambda: ["--torq-max-nss-programs-size", "402653184"]
     exporter.export_torq()
 
     assert calls == [[
@@ -96,10 +134,10 @@ def test_symbolic_decoder_replaces_run_derived_nss_budget(tmp_path, monkeypatch)
 def test_standalone_recompile_reuses_exact_component_flags(tmp_path, monkeypatch):
     calls = _fake_compile(monkeypatch)
     monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
-    exporter = StubExporter(tmp_path, {"model": _tiny_model(), "lm_head": _tiny_model()})
+    exporter = StubDecoderExporter(
+        tmp_path, {"model": _tiny_model(symbolic=True), "lm_head": _tiny_model()}, batch_prefill_sizes=(1, 4)
+    )
     exporter.export_onnx(validate=False, cleanup=False)
-    exporter._symbolic_prefill = True
-    exporter._batch_prefill_sizes = (1, 4)
     exporter.export_torq(torq_compile_args=["--torq-disable-slicing"])
     pipeline_flags = calls.copy()
     calls.clear()
@@ -116,10 +154,10 @@ def test_standalone_recompile_reuses_exact_component_flags(tmp_path, monkeypatch
 def test_partial_recompile_keeps_skipped_component_flags(tmp_path, monkeypatch):
     _fake_compile(monkeypatch)
     monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
-    exporter = StubExporter(tmp_path, {"model": _tiny_model(), "lm_head": _tiny_model()})
+    exporter = StubDecoderExporter(
+        tmp_path, {"model": _tiny_model(symbolic=True), "lm_head": _tiny_model()}, batch_prefill_sizes=(1, 4)
+    )
     exporter.export_onnx(validate=False, cleanup=False)
-    exporter._symbolic_prefill = True
-    exporter._batch_prefill_sizes = (1, 4)
     exporter.export_torq()
     exporter.export_torq(skip=["model"])
     root = exporter._export_paths["model"].parent

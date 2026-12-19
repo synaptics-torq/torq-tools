@@ -15,7 +15,7 @@ from . import DEFAULT_CONTEXT_LENGTH, add_liquid_export_args
 from ._graph import LiquidOnnxGraphEditor
 from ._inference import LiquidDynamic, LiquidStatic
 from ...graph_edit.harness import EditSpec, GraphEditHarness, ctx, render_graph_edit_plan
-from ...model_export.onnx import OnnxModelExporterBase
+from ...model_export.decoder import DecoderModelExporterBase
 from ...model_export.validation import validate_long_context
 from ...utils.onnx import external_data_cwd, load_onnx_lazy
 
@@ -41,7 +41,7 @@ HF_REPO_ONNX: dict[str, tuple[str, ...]] = {
     ),
 }
 
-class LiquidModelExporter(OnnxModelExporterBase):
+class LiquidModelExporter(DecoderModelExporterBase):
     """Exporter for the LiquidAI LFM2.5 hybrid model.
 
     LFM2.5 is a hybrid conv + attention LM.  The source ONNX uses
@@ -74,7 +74,6 @@ class LiquidModelExporter(OnnxModelExporterBase):
     ):
         self._extract_embeddings = extract_embeddings
         self._read_only_kv_cache = True
-        self._context_length = context_length
         self._onnx_source_dir = onnx_source_dir
         self._model_size = model_size
         self._hf_repo = HF_REPO_BASE[model_size]
@@ -132,7 +131,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
             show_model_info=show_model_info,
             dynamic_quantize=dynamic_quantize,
             split_weights=split_weights,
-            decoder_component="model",
+            context_length=context_length,
             prefill_profile_repo=self._hf_repo if self._split_lm_head else None,
             batch_prefill=batch_prefill,
             batch_prefill_sizes=batch_prefill_sizes,
@@ -234,12 +233,8 @@ class LiquidModelExporter(OnnxModelExporterBase):
         return {"model": model}
 
     def _export_path_for_component(self, component: str) -> Path:
-        if getattr(self, "_split_lm_head", False):
-            filenames = {
-                "model": "transformer.onnx",
-            }
-            if component in filenames:
-                return self._export_dir / filenames[component]
+        if self._split_lm_head and component == self._decoder_component:
+            return self._export_dir / "transformer.onnx"
         return super()._export_path_for_component(component)
 
     def _convert_source_model(
@@ -370,7 +365,7 @@ class LiquidModelExporter(OnnxModelExporterBase):
                     io.name = rename_map[io.name]
 
         # Step 2: defer to base sanitizer for any remaining illegal chars.
-        return OnnxModelExporterBase.sanitize_onnx_names(model)
+        return DecoderModelExporterBase.sanitize_onnx_names(model)
 
     def check_model(self, model: onnx.ModelProto, skip_data_prop: bool = False) -> onnx.ModelProto:
         if model.ir_version > 10:
@@ -1416,8 +1411,7 @@ def export_liquid_from_args(args: argparse.Namespace):
         keep_conv1d=args.keep_conv1d,
         split_lm_head=args.split_lm_head,
     )
-    from ...model_export.prefill import configure_batch_prefill
-    configure_batch_prefill(exporter, args)
+    exporter.configure_batch_prefill(args)
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))

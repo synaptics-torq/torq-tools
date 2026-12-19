@@ -15,7 +15,8 @@ from . import DEFAULT_CONTEXT_LENGTH, add_smollm2_export_args
 from ._inference import SmolLM2Dynamic, SmolLM2Static, _repo_id_for_size
 from ...graph_edit.edits import DecoderGraphEditor
 from ...graph_edit.harness import EditSpec, GraphEditHarness, ctx, render_graph_edit_plan
-from ...model_export.onnx import OnnxModelExporterBase, ORTOptimizerConfig
+from ...model_export.decoder import DecoderModelExporterBase
+from ...model_export.onnx import ORTOptimizerConfig
 from ...model_export.validation import validate_decoder_only_onnx
 from ...model_export.hf import optimum_export_onnx
 from ...utils.onnx import load_onnx_lazy, validate_onnx_source_dir
@@ -25,7 +26,7 @@ from ...utils.logging import (
 )
 
 
-class SmolLM2ModelExporter(OnnxModelExporterBase):
+class SmolLM2ModelExporter(DecoderModelExporterBase):
 
     def __init__(
         self,
@@ -49,7 +50,6 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             raise ValueError("split LM head requires decoder conversion")
         self._instruct_model = instruct_model
         self._extract_embeddings = extract_embeddings
-        self._context_length = context_length
         self._onnx_source_dir = validate_onnx_source_dir(
             onnx_source_dir, required_files=("tokenizer.json",)
         )
@@ -69,7 +69,7 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             show_model_info=show_model_info,
             dynamic_quantize=dynamic_quantize,
             split_weights=split_weights,
-            decoder_component="model",
+            context_length=context_length,
             prefill_profile_repo=self._hf_repo if self._split_lm_head else None,
             batch_prefill=batch_prefill,
             batch_prefill_sizes=batch_prefill_sizes,
@@ -305,8 +305,7 @@ def export_smollm2_from_args(args: argparse.Namespace):
         dynamic_quantize=args.dynamic_quantize,
         split_weights=args.split_weights,
     )
-    from ...model_export.prefill import configure_batch_prefill
-    configure_batch_prefill(exporter, args)
+    exporter.configure_batch_prefill(args)
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))

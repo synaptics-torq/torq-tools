@@ -33,11 +33,8 @@ from ...model_export.hf import (
     hf_download_source_model,
     optimum_export_onnx,
 )
-from ...model_export.onnx import (
-    DQLWeightQuantizer,
-    ORTOptimizerConfig,
-    OnnxModelExporterBase,
-)
+from ...model_export.decoder import DecoderModelExporterBase
+from ...model_export.onnx import DQLWeightQuantizer
 from ...model_export.validation import validate_long_context
 from ...utils.logging import configure_logging
 
@@ -45,7 +42,7 @@ from ...utils.logging import configure_logging
 # Trimmed LM-head vocab is padded to a multiple of this (see _patch_static_model).
 VOCAB_PAD_MULTIPLE = 64
 
-class QwenModelExporter(OnnxModelExporterBase):
+class QwenModelExporter(DecoderModelExporterBase):
     """Export Qwen models to static ONNX and Torq artifacts."""
 
     def __init__(
@@ -117,8 +114,8 @@ class QwenModelExporter(OnnxModelExporterBase):
 
         if context_length is None:
             context_length = 256 if self._config.model_type == "qwen3" else 2048
-        self._context_length = context_length
 
+        # Omit ORT optimization because it serializes multi-GB external weights.
         super().__init__(
             "fp32",
             static_models,
@@ -126,15 +123,10 @@ class QwenModelExporter(OnnxModelExporterBase):
             Path(models_dir) / self._hf_repo,
             show_model_info=show_model_info,
             decoder_component=None if split_model else "model",
+            context_length=context_length,
             prefill_profile_repo=self._hf_repo if self._split_lm_head else None,
             batch_prefill=batch_prefill,
             batch_prefill_sizes=batch_prefill_sizes,
-            opt_configs={
-                "model": ORTOptimizerConfig(
-                    num_heads=self._config.num_attention_heads,
-                    hidden_size=self._config.hidden_size,
-                )
-            },
         )
 
     def _setup_dirs(self) -> list[Path]:
@@ -227,22 +219,6 @@ class QwenModelExporter(OnnxModelExporterBase):
 
         return {"model": model}
     
-    def optimize_model(self,
-        model_path: str | os.PathLike,
-        opt_config,
-    ) -> None:
-        """
-        Skip ONNX Runtime optimization for the initial Qwen exporter.
-
-        ONNX Runtime currently reloads and saves the complete multi-gigabyte
-        Qwen model as one protobuf message, which exceeds the serialization
-        limit. The static graph will be tested without this optional stage.
-        """
-        del model_path, opt_config
-        self._logger.info(
-            "(model) Skipping ONNX Runtime optimization for large external-data model"
-        )
-
     def graph_edit_blocks(self) -> dict[str, list[EditSpec]]:
         head_dim = getattr(self._config, "head_dim", None) or (
             self._config.hidden_size // self._config.num_attention_heads
@@ -953,14 +929,13 @@ class QwenModelExporter(OnnxModelExporterBase):
         if self._split_model:
             skip = list(skip) + ["model"]
 
-        flags_entry = self._compile_flags_entry(compiler_path)
-        common_flags = list(flags_entry.get("common") or [])
-        component_flags = {}
-        for comp, path in self._export_paths.items():
-            if comp not in skip:
-                name = "transformer" if comp == "model" and self._split_lm_head else Path(path).stem
-                flags = common_flags + list(flags_entry.get(name) or []) + list(torq_compile_args or [])
-                component_flags[comp] = self._decoder_compile_flags(flags, comp, compiler_path, torq_compile_args or ())
+        components = {
+            comp: "transformer" if comp == "model" and self._split_lm_head else path.stem
+            for comp, path in self._export_paths.items() if comp not in skip
+        }
+        component_flags, asset_flags = self._compile_flags(
+            components, self._compile_flags_entry(compiler_path), compiler_path, list(torq_compile_args or [])
+        )
 
         if self._torq_dir.exists():
             shutil.rmtree(self._torq_dir, ignore_errors=True)
@@ -996,7 +971,7 @@ class QwenModelExporter(OnnxModelExporterBase):
                 None,
             )
 
-            name = "transformer" if comp == "model" and self._split_lm_head else Path(onnx_path).stem
+            name = components[comp]
             compile_torq_model(
                 onnx_path,
                 self._torq_dir,
@@ -1021,8 +996,7 @@ class QwenModelExporter(OnnxModelExporterBase):
             )
 
         variant = self._quantize_dir if self._weight_quantization else self._export_dir
-        self._stage_compiled_assets({variant}, common_flags + list(torq_compile_args or []))
-        self._name_trimmed_lm_head()
+        self._stage_compiled_assets({variant}, asset_flags)
         self._record_component_compile_flags(component_flags)
 
 
@@ -1084,8 +1058,7 @@ def export_qwen_from_args(args: argparse.Namespace) -> None:
         split_lm_head=args.split_lm_head,
         weight_quantization=weight_quantization,
     )
-    from ...model_export.prefill import configure_batch_prefill
-    configure_batch_prefill(exporter, args)
+    exporter.configure_batch_prefill(args)
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))

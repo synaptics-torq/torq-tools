@@ -21,7 +21,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 import torq.model_export.onnx as me
 from torq.utils.compile import COMPILE_FLAGS_FILE, select_compile_flags_entry
-from support.model_export import StubExporter
+from support.model_export import StubDecoderExporter, StubExporter
 
 pytestmark = pytest.mark.unit
 
@@ -273,13 +273,12 @@ def test_export_torq_applies_model_flags_before_user_flags(tmp_path, monkeypatch
 
 
 def test_symbolic_development_compiler_keeps_model_and_component_flags(tmp_path, monkeypatch):
-    exporter = _exporter(tmp_path)
+    exporter = StubDecoderExporter(tmp_path, {}, batch_prefill=True)
     path = _flags_file(tmp_path, ["--common"])
     path.write_text(json.dumps({"2.3.1": {"common": ["--common"], "transformer": ["--component"]}}))
     exporter._compile_flags_file = lambda: path
-    exporter._symbolic_prefill = True
     monkeypatch.setattr(me, "get_iree_version", lambda compiler_path=None: "0.dev0+supported")
-    assert exporter._model_compile_flags(component="transformer") == ["--common", "--component"]
+    assert exporter._model_compile_flags(exporter._compile_flags_entry(), component="transformer") == ["--common", "--component"]
 
 
 def test_export_torq_quantized_variant_gets_dynamic_quantize_flags(tmp_path, monkeypatch):
@@ -296,12 +295,10 @@ def test_export_torq_quantized_variant_gets_dynamic_quantize_flags(tmp_path, mon
 def test_mixed_precision_prefill_uses_declared_decoder(tmp_path, monkeypatch, skip, sizes):
     calls = _fake_compile(monkeypatch)
     monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
-    exporter = StubExporter(tmp_path, {"body": _tiny_matmul_model(symbolic=True), "model": _tiny_matmul_model()},
-                            dynamic_quantize=True)
-    exporter._decoder_component = "body"
-    exporter._prefill_profile_repo = "repo"
-    exporter._context_length = 256
-    exporter._symbolic_prefill = True
+    exporter = StubDecoderExporter(
+        tmp_path, {"body": _tiny_matmul_model(symbolic=True), "model": _tiny_matmul_model()},
+        dynamic_quantize=True, decoder_component="body", prefill_profile_repo="repo", batch_prefill=True,
+    )
     entry = {
         "common": ["--common"],
         "dynamic_quantize": ["--int8"],
