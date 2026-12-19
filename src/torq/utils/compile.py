@@ -13,7 +13,6 @@ from shutil import copy2
 
 try:
     import torq.compiler.tools as torq_c
-    import iree.compiler.tflite as iree_tflite_compile
     TORQ_C_PYAPI = True
 except ImportError:
     TORQ_C_PYAPI = False
@@ -69,7 +68,7 @@ def get_iree_version(compiler: str | None = None) -> str | None:
     out = None
     try:
         out = subprocess.check_output([compiler, "--version"], text=True)
-    except FileNotFoundError:
+    except (OSError, subprocess.CalledProcessError):
         pass
     if out is not None:
         m = re.search(r"IREE compiler version ([\w.\-+]+)", out)
@@ -144,42 +143,6 @@ def export_onnx_to_mlir(
             ) from None
 
 
-def export_tflite_to_mlir(
-    tflite_model: str | Path,
-    mlir_model: str | Path | None = None,
-):
-    if not Path(tflite_model).exists():
-        raise FileNotFoundError(f"TFLite model '{tflite_model}' not found")
-
-    if TORQ_C_PYAPI:
-        iree_tflite_compile.compile_file(
-            str(tflite_model),
-            import_only=True,
-            output_file=str(mlir_model)
-        )
-    else:
-        logger.warning("Torq compiler python API not found, will attempt fallback to `iree-import-tflite` binary")
-        try:
-            subprocess.check_output(
-                [
-                    "iree-import-tflite",
-                    str(tflite_model),
-                    "-o", str(mlir_model)
-                ],
-                text=True,
-                stderr=subprocess.STDOUT,
-            )
-        except FileNotFoundError:
-            raise RuntimeError(
-                "iree-import-tflite binary not found in PATH"
-            ) from None
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(
-                f"Failed to export TFLite model via '{' '.join(e.cmd)}':\n    "
-                + "\n    ".join(e.output.strip().splitlines())
-            ) from None
-
-
 def compile_mlir_for_vm(
     mlir_model: str | Path,
     output_model: str | Path,
@@ -214,7 +177,13 @@ def compile_mlir_for_vm(
                 "--torq-target-host-triple=native"
             ]
 
-    if TORQ_C_PYAPI and not use_binary:
+    # An explicit compiler pin (--compiler-path or TORQ_COMPILER_PATH) selects
+    # the binary: the Python API always compiles with its own bundled compiler,
+    # so honoring the pin means bypassing the API. Preflight and version checks
+    # resolve through the same _resolve_compiler, so pinning now means the
+    # checked compiler is the one that compiles.
+    pinned = compiler_path or os.environ.get("TORQ_COMPILER_PATH")
+    if TORQ_C_PYAPI and not use_binary and not pinned:
         compiled_bytes = torq_c.compile_file(
             str(mlir_model),
             target_backends=[target],
@@ -262,18 +231,12 @@ def export_torq(
     input_model = Path(input_model)
     output_dir = Path(output_dir)
     model_name = input_model.stem
-    model_type = input_model.suffix
-    if model_type not in (".onnx", ".tflite"):
-        raise ValueError(
-            f"Unsupported model type '{model_type}'. Supported extensions are: .onnx, .tflite"
-        )
+    if input_model.suffix != ".onnx":
+        raise ValueError(f"Unsupported model type '{input_model.suffix}'. Expected .onnx")
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temp_dir:
         mlir_model = Path(temp_dir) / f"{model_name}.mlir"
-        if model_type == ".onnx":
-            export_onnx_to_mlir(input_model, mlir_model, opset=opset)
-        else:
-            export_tflite_to_mlir(input_model, mlir_model)
+        export_onnx_to_mlir(input_model, mlir_model, opset=opset)
         copy2(mlir_model, output_dir / f"{model_name}.mlir")
         if compile_vmfb:
             vmfb_model = output_dir / f"{model_name}.vmfb"
@@ -343,8 +306,8 @@ def main():
     parser.add_argument(
         "model",
         type=Path,
-        metavar=".onnx | .tflite | .mlir",
-        help="Path to MLIR or ONNX/TFLite model"
+        metavar=".onnx | .mlir",
+        help="Path to an ONNX or MLIR model"
     )
     parser.add_argument(
         "-t", "--target",
@@ -389,6 +352,9 @@ def main():
         sys.exit(1)
 
     model_file: Path = args.model
+    model_type = model_file.suffix.lower()
+    if model_type not in (".onnx", ".mlir"):
+        parser.error(f"Unsupported model type '{model_type}'. Expected .onnx or .mlir")
     output_model: Path = args.output or model_file.parent / (model_file.stem + ".vmfb")
     output_dir: Path = output_model.parent
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -406,7 +372,7 @@ def main():
     file_flags: list[str] = []
     flags_file = model_file.parent / COMPILE_FLAGS_FILE
     if (data := read_compile_flags_file(flags_file)):
-        file_flags = list(data.get("flags") or [])
+        file_flags = list(data.get("components", {}).get(model_file.stem, data.get("flags") or []))
         if file_flags:
             logger.info(
                 "Loaded %d torq-compile flags from '%s' (append --compile-flags to override)",
@@ -421,18 +387,10 @@ def main():
         ]
     logger.debug("Added torq-compile debug args, current args: %s", str(torq_compile_args))
 
-    model_type: str = model_file.suffix.lower()
-    if model_type != ".mlir":
-        mlir_model: Path = output_dir / (model_file.stem + ".mlir")
-        if model_type == ".onnx":
-            logger.info("Exporting ONNX model '%s' to MLIR...", str(model_file))
-            export_onnx_to_mlir(model_file, mlir_model, opset=args.opset)
-        elif model_type == ".tflite":
-            logger.info("Exporting TFLite model '%s' to MLIR...", str(model_file))
-            export_tflite_to_mlir(model_file, mlir_model)
-        else:
-            print(f"Unsupported model type '{model_type}'")
-            sys.exit(1)
+    if model_type == ".onnx":
+        mlir_model = output_dir / (model_file.stem + ".mlir")
+        logger.info("Exporting ONNX model '%s' to MLIR...", str(model_file))
+        export_onnx_to_mlir(model_file, mlir_model, opset=args.opset)
         logger.info("Successfully exported '%s'", str(mlir_model))
     else:
         mlir_model: Path = model_file

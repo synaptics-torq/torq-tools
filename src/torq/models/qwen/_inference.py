@@ -6,7 +6,6 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-import ml_dtypes
 import numpy as np
 
 try:
@@ -22,7 +21,6 @@ except ImportError:
 from ...inference.runners import (
     InferenceRunner,
     ORTInferenceRunner,
-    VMFBInferenceRunner,
 )
 from ...inference.transformers import (
     DecoderOnlyConfig,
@@ -132,7 +130,7 @@ class QwenDynamic(QwenBase, DynamicDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         repo_id: str | None = None,
     ):
         config_path = _resolve_asset_path(
@@ -151,7 +149,7 @@ class QwenDynamic(QwenBase, DynamicDecoderOnlyRunner):
             model,
             ModelConfig.from_json_config(config_path),
             max_prompt_tokens,
-            max_gen_tokens,
+            max_new_tokens,
             _load_tokenizer(tokenizer_path),
             None,
             include_position_ids=True,
@@ -162,7 +160,7 @@ class QwenDynamic(QwenBase, DynamicDecoderOnlyRunner):
         cls,
         model_path: str | os.PathLike,
         max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         n_threads: int | None = None,
         repo_id: str | None = None,
     ) -> "QwenDynamic":
@@ -172,33 +170,9 @@ class QwenDynamic(QwenBase, DynamicDecoderOnlyRunner):
                 n_threads=n_threads,
             ),
             max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
+            max_new_tokens=max_new_tokens,
             repo_id=repo_id,
         )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
-        n_threads: int | None = None,
-        repo_id: str | None = None,
-    ) -> "QwenDynamic":
-        return cls(
-            VMFBInferenceRunner(
-                model_path,
-                n_threads=n_threads,
-            ),
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            repo_id=repo_id,
-        )
-
-
-class _PathInferenceRunner(InferenceRunner):
-    def _infer(self, inputs):
-        raise RuntimeError("Path-only runner cannot infer")
 
 
 class QwenStatic(QwenBase, StaticDecoderOnlyRunner):
@@ -206,28 +180,11 @@ class QwenStatic(QwenBase, StaticDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int,
-        max_gen_tokens: int,
+        context_length: int,
         repo_id: str | None = None,
         combined_kv_io: bool = True,
         lm_head: InferenceRunner | None = None,
-        split_parts: tuple[
-            InferenceRunner,
-            InferenceRunner,
-        ]
-        | None = None,
     ):
-        self._lm_head = lm_head
-        self._split_parts = split_parts
-        self._split_runtime = split_parts is not None
-        # Single transformer graph with host embeddings and a separate LM head
-        # (``--split-lm-head`` exports).
-        self._lm_head_split = lm_head is not None and split_parts is None
-
-        if self._split_runtime and not combined_kv_io:
-            raise ValueError(
-                "Split Qwen VMFBs require combined_kv_io=True"
-            )
-
         config_path = _resolve_asset_path(
             model.model_path,
             "config.json",
@@ -242,19 +199,19 @@ class QwenStatic(QwenBase, StaticDecoderOnlyRunner):
         token_embeddings = None
         token_id_lut = None
 
-        if self._split_runtime or self._lm_head_split:
+        if lm_head is not None:
             model_dir = Path(model.model_path).parent
             embeddings_path = model_dir / "token_embeddings.npy"
             token_lut_path = model_dir / "token_id_lut.npy"
 
             if not embeddings_path.exists():
                 raise FileNotFoundError(
-                    f"Split Qwen runtime requires {embeddings_path}"
+                    f"Split Qwen LM head requires {embeddings_path}"
                 )
 
             if not token_lut_path.exists():
                 raise FileNotFoundError(
-                    f"Split Qwen runtime requires {token_lut_path}"
+                    f"Split Qwen LM head requires {token_lut_path}"
                 )
 
             token_embeddings = np.load(
@@ -268,7 +225,7 @@ class QwenStatic(QwenBase, StaticDecoderOnlyRunner):
             model,
             ModelConfig.from_json_config(config_path),
             max_prompt_tokens,
-            max_gen_tokens,
+            context_length,
             _load_tokenizer(tokenizer_path),
             None,
             combined_kv_io=combined_kv_io,
@@ -277,134 +234,9 @@ class QwenStatic(QwenBase, StaticDecoderOnlyRunner):
             lm_head=lm_head,
         )
 
-    def _init_cache(self) -> dict[str, np.ndarray]:
-        if not self._split_runtime:
-            return StaticDecoderOnlyRunner._init_cache(self)
-        dtype = np.dtype(ml_dtypes.bfloat16)
-        if self._combined_kv_io:
-            return {name: self._kv_cache_zeros(name, dtype) for name in (f"past_key_values.{i}.key_value" for i in range(self._n_layers))}
-        return {f"past_key_values.{i}.{typ}": np.zeros([1, self._n_kv_heads, self._max_gen_tokens, self._head_dim], dtype=dtype) for i in range(self._n_layers) for typ in ("key", "value")}
-
-    def _run_split_part(
-        self,
-        runner: InferenceRunner,
-        inputs: dict[str, np.ndarray],
-    ) -> list[np.ndarray]:
-        return [
-            np.asarray(output).copy()
-            for output in runner.infer(inputs)
-        ]
-
-    def _llm_step(self, token: int, curr_seq_len: int) -> tuple[int, list[np.ndarray]]:
-        if not self._split_runtime:
-            return StaticDecoderOnlyRunner._llm_step(self, token, curr_seq_len)
-
-        token_embedding = np.expand_dims(self._token_embeddings[token].view(ml_dtypes.bfloat16), axis=(0, 1))
-        position_ids = np.array([[curr_seq_len]], dtype=np.int32)
-        cache_values = list(self._kv_cache.values())
-
-        a_names = list(self._kv_cache.keys())[:14]
-        b_names = list(self._kv_cache.keys())[14:]
-        a_inputs = {"token_embedding": token_embedding, "position_ids": position_ids}
-        a_inputs.update(dict(zip(a_names, cache_values[:14])))
-        a_outputs = self._run_split_part(
-            self._split_parts[0],
-            a_inputs,
-        )
-        a_cache = a_outputs[:14]
-        hidden_states = a_outputs[14]
-
-        b_inputs = {"token_embedding": hidden_states, "position_ids": position_ids}
-        b_inputs.update(dict(zip(b_names, cache_values[14:])))
-        b_outputs = self._run_split_part(
-            self._split_parts[1],
-            b_inputs,
-        )
-        b_cache = b_outputs[:14]
-        last_hidden = b_outputs[14]
-
-        logits = self._lm_head.infer([last_hidden])[0]
-        next_token = self.sample_next_token(
-            logits[0, -1]
-        )
-
-        if self._token_id_lut is not None:
-            if next_token >= len(self._token_id_lut):
-                raise RuntimeError(f"Sampled compact token index {next_token} outside token ID LUT with {len(self._token_id_lut)} entries")
-            next_token = int(self._token_id_lut[next_token])
-
-        return next_token, a_cache + b_cache
-
     @classmethod
-    def from_onnx(cls, model_path: str | os.PathLike, max_gen_tokens: int, max_inp_len: int | None = None, n_threads: int | None = None, repo_id: str | None = None, combined_kv_io: bool = True) -> "QwenStatic":
+    def from_onnx(cls, model_path: str | os.PathLike, context_length: int, max_inp_len: int | None = None, n_threads: int | None = None, repo_id: str | None = None, combined_kv_io: bool = True) -> "QwenStatic":
         model_path = Path(model_path)
         lm_head_path = model_path.parent / "lm_head.onnx"
         lm_head = ORTInferenceRunner(lm_head_path, n_threads=n_threads) if lm_head_path.exists() else None
-        return cls(ORTInferenceRunner(model_path, n_threads=n_threads), max_prompt_tokens=max_inp_len, max_gen_tokens=max_gen_tokens, repo_id=repo_id, combined_kv_io=combined_kv_io, lm_head=lm_head)
-
-    @classmethod
-    def from_vmfb(cls, model_path: str | os.PathLike, max_gen_tokens: int, max_inp_len: int | None = None, n_threads: int | None = None, repo_id: str | None = None, combined_kv_io: bool = True) -> "QwenStatic":
-        model_path = Path(model_path)
-        # A trimmed-vocabulary LM head is named lm_head.vmfb.trim.
-        lm_head_path = next(
-            (p for p in (model_path.parent / "lm_head.vmfb.trim", model_path.parent / "lm_head.vmfb") if p.exists()),
-            model_path.parent / "lm_head.vmfb",
-        )
-        lm_head = VMFBInferenceRunner(lm_head_path, n_threads=n_threads, device_uri="torq") if lm_head_path.exists() else None
-        return cls(VMFBInferenceRunner(model_path, n_threads=n_threads, device_uri="torq"), max_prompt_tokens=max_inp_len, max_gen_tokens=max_gen_tokens, repo_id=repo_id, combined_kv_io=combined_kv_io, lm_head=lm_head)
-
-    @classmethod
-    def from_split_vmfb(
-        cls,
-        parts_dir: str | os.PathLike,
-        max_gen_tokens: int,
-        max_inp_len: int | None = None,
-        repo_id: str | None = None,
-        combined_kv_io: bool = True,
-    ) -> "QwenStatic":
-        parts_dir = Path(parts_dir)
-
-        part_a_path = parts_dir / "transformer_part_A.vmfb"
-        part_b_path = parts_dir / "transformer_part_B.vmfb"
-        lm_head_path = parts_dir / "lm_head.vmfb"
-
-        for path in (
-            part_a_path,
-            part_b_path,
-            lm_head_path,
-        ):
-            if not path.exists():
-                raise FileNotFoundError(
-                    f"Split Qwen VMFB not found: {path}"
-                )
-
-        config_path = parts_dir / "config.json"
-        if not config_path.exists():
-            raise FileNotFoundError(
-                f"Split Qwen config not found: {config_path}"
-            )
-
-        path_holder = _PathInferenceRunner(config_path)
-
-        part_a = VMFBInferenceRunner(
-            part_a_path,
-            device_uri="torq",
-        )
-        part_b = VMFBInferenceRunner(
-            part_b_path,
-            device_uri="torq",
-        )
-        lm_head = VMFBInferenceRunner(
-            lm_head_path,
-            device_uri="torq",
-        )
-
-        return cls(
-            path_holder,
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            repo_id=repo_id,
-            combined_kv_io=combined_kv_io,
-            lm_head=lm_head,
-            split_parts=(part_a, part_b),
-        )
+        return cls(ORTInferenceRunner(model_path, n_threads=n_threads), max_prompt_tokens=max_inp_len, context_length=context_length, repo_id=repo_id, combined_kv_io=combined_kv_io, lm_head=lm_head)

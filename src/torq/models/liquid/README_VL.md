@@ -62,8 +62,7 @@ The conversion command above writes to `models/liquid-2p5-450M-VL/export/split_l
 | Artifact | Produced by |
 |---|---|
 | `transformer.vmfb`, `lm_head.vmfb` | Default split decoder |
-| `transformer_prefill.vmfb` | Batched text prefill, enabled by default; `--batch-prefill 0` disables it |
-| `decoder_model_merged.vmfb` | `--no-split-lm-head --batch-prefill 0` |
+| `decoder_model_merged.vmfb` | `--no-split-lm-head` |
 | `vision_encoder_128.vmfb` or `vision_encoder_256.vmfb` | `--vision-res 128` or `--vision-res 256` |
 | `decoder_image_2part_A.vmfb`, `decoder_image_2part_B.vmfb` | `--image-decoder-parts`; 3- and 5-part exports use the corresponding part count and labels |
 | `token_embeddings.npy`, configuration and tokenizer files | Staged alongside compiled models |
@@ -77,4 +76,4 @@ The exporter produces separate components. Image preprocessing, merging image fe
 - The source vision encoder has dynamic image shapes. Use a static `--vision-res` export for Torq deployment.
 - Static vision and image-prefill compilation can take substantial time and memory. The 256-resolution vision VMFB can approach 1.77 GB; check that the generated artifacts fit the target's memory alongside runtime state.
 - Automatic end-to-end vision-language validation is not performed by this exporter. Validate image preprocessing and component integration with the deployment runner. See the [validation notes](../README.md#validation) for ONNX Runtime checks.
-- Set `--max-gen-tokens` large enough for the image tokens, text prompt and generated response.
+- Set `--context-length` large enough for the image tokens, text prompt and generated response.

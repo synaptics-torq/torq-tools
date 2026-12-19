@@ -21,7 +21,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 import torq.model_export.onnx as me
 from torq.utils.compile import COMPILE_FLAGS_FILE, select_compile_flags_entry
-from support.model_export import StubExporter
+from support.model_export import StubDecoderExporter, StubExporter
 
 pytestmark = pytest.mark.unit
 
@@ -61,16 +61,17 @@ def _flags_file(
     return path
 
 
-def _tiny_matmul_model() -> onnx.ModelProto:
+def _tiny_matmul_model(*, symbolic=False) -> onnx.ModelProto:
     """Small model with a MatMul so the quantize/convert stages have work."""
+    name, shape = ("inputs_embeds", [1, "sequence_length"]) if symbolic else ("x", [1])
     weight = np.ones((4, 8), dtype=np.float32)
     graph = helper.make_graph(
         [
-            helper.make_node("MatMul", ["x", "W"], ["y"]),
+            helper.make_node("MatMul", [name, "W"], ["y"]),
         ],
         "main",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 8])],
+        [helper.make_tensor_value_info(name, TensorProto.FLOAT, [*shape, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [*shape, 8])],
         [numpy_helper.from_array(weight, name="W")],
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
@@ -92,8 +93,8 @@ def test_source_tree_model_flag_files_are_complete():
         path = models_dir / model / COMPILE_FLAGS_FILE
         assert path.is_file(), f"missing validated flags for {model}"
         data = json.loads(path.read_text())
-        for version, entry in data.items():
-            assert entry.get("common"), f"{model} {version}: empty common flags"
+        for compiler_version, entry in data.items():
+            assert entry.get("common"), f"{model} {compiler_version}: empty common flags"
         # The float-only moonshine_streaming exporter inlines the workaround
         # into common (it never compiles a dynamic_quantize variant); the
         # other models carry it as a dynamic_quantize group.
@@ -113,14 +114,14 @@ def test_source_tree_model_flag_files_are_complete():
     llm = json.loads((models_dir / "gemma3" / COMPILE_FLAGS_FILE).read_text())
     for model in ("moonshine", "moonshine_streaming"):
         data = json.loads((models_dir / model / COMPILE_FLAGS_FILE).read_text())
-        for version, entry in llm.items():
+        for compiler_version, entry in llm.items():
             entry = {
                 group: [f for f in flags if f != STREAM_SCHEDULE_FLAG]
                 for group, flags in entry.items()
             }
             inlined = {"common": entry["common"] + entry.get("dynamic_quantize", [])}
-            assert data.get(version) in (entry, inlined), (
-                f"{model}: {version} flags drifted from the LLM set"
+            assert data.get(compiler_version) in (entry, inlined), (
+                f"{model}: {compiler_version} flags drifted from the LLM set"
             )
 
 
@@ -217,6 +218,8 @@ def test_get_iree_version_falls_back_to_pip_package(monkeypatch, tmp_path):
     monkeypatch.setattr(tc, "version", lambda name: "2.2.1")
     assert tc.get_iree_version(wheel_script) == "2.2.1"
     assert tc.get_iree_version(tmp_path / "missing") == "2.2.1"
+    wheel_script.write_text("#!/bin/sh\nexit 1\n")
+    assert tc.get_iree_version(wheel_script) == "2.2.1"
 
     def missing(name):
         raise tc.PackageNotFoundError(name)
@@ -229,7 +232,7 @@ def test_get_iree_version_falls_back_to_pip_package(monkeypatch, tmp_path):
 def test_export_onnx_writes_variant_snapshot(tmp_path):
     exporter = _exporter(tmp_path)
     exporter._compile_flags_file = lambda: _flags_file(tmp_path, ["--a"], ["--b"])
-    exporter._batch_prefill = 64
+    exporter._auto_torq_compile_extras = lambda: ["--torq-max-nss-programs-size", me.TORQ_MAX_NSS_PROGRAMS_SIZE]
     exporter.export_onnx(validate=False, cleanup=False)
 
     snapshot = json.loads((exporter.export_dir / COMPILE_FLAGS_FILE).read_text())
@@ -269,13 +272,52 @@ def test_export_torq_applies_model_flags_before_user_flags(tmp_path, monkeypatch
     assert calls == [["--a", "--user"]]
 
 
+def test_symbolic_development_compiler_keeps_model_and_component_flags(tmp_path, monkeypatch):
+    exporter = StubDecoderExporter(tmp_path, {}, batch_prefill=True)
+    path = _flags_file(tmp_path, ["--common"])
+    path.write_text(json.dumps({"2.3.1": {"common": ["--common"], "transformer": ["--component"]}}))
+    exporter._compile_flags_file = lambda: path
+    monkeypatch.setattr(me, "get_iree_version", lambda compiler_path=None: "0.dev0+supported")
+    assert exporter._model_compile_flags(exporter._compile_flags_entry(), component="transformer") == ["--common", "--component"]
+
+
 def test_export_torq_quantized_variant_gets_dynamic_quantize_flags(tmp_path, monkeypatch):
     calls = _fake_compile(monkeypatch)
     exporter = _exporter(tmp_path, dynamic_quantize=True)
     exporter._compile_flags_file = lambda: _flags_file(tmp_path, ["--a"], ["--b"])
+    exporter.dynamic_quantize_models()
     exporter.export_torq()
 
     assert calls == [["--a", "--b"]]
+
+
+@pytest.mark.parametrize("skip, sizes", [("body", "1,4"), ("model", "1,8")])
+def test_mixed_precision_prefill_uses_declared_decoder(tmp_path, monkeypatch, skip, sizes):
+    calls = _fake_compile(monkeypatch)
+    monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
+    exporter = StubDecoderExporter(
+        tmp_path, {"body": _tiny_matmul_model(symbolic=True), "model": _tiny_matmul_model()},
+        dynamic_quantize=True, decoder_component="body", prefill_profile_repo="repo", batch_prefill=True,
+    )
+    entry = {
+        "common": ["--common"],
+        "dynamic_quantize": ["--int8"],
+        "batch_prefill": {"repo": {
+            "fp32": {"256": {"decoder": ["--torq-batch-sizes=1,4"]}},
+            "w8a8": {"256": {"decoder": ["--torq-batch-sizes=1,8"]}},
+        }},
+    }
+    monkeypatch.setattr(exporter, "_compile_flags_entry", lambda *_: entry)
+    exporter.export_onnx(validate=False, cleanup=False)
+    exporter.dynamic_quantize_models(skip=[skip])
+    snapshot = json.loads((exporter._quantize_dir / COMPILE_FLAGS_FILE).read_text())
+    assert snapshot["components"][skip] == ["--common"]
+    exporter.export_torq()
+
+    decoder, other = calls
+    assert decoder[-1] == f"--torq-batch-sizes={sizes}"
+    assert ("--int8" in decoder) == (skip != "body")
+    assert other == (["--common", "--int8"] if skip == "body" else ["--common"])
 
 
 def test_export_torq_selects_flags_for_compiler_version(tmp_path, monkeypatch):
@@ -298,6 +340,7 @@ def test_export_torq_selects_flags_for_compiler_version(tmp_path, monkeypatch):
     monkeypatch.setattr(me, "get_iree_version", lambda compiler_path=None: "2.2.1")
     exporter = _exporter(tmp_path, dynamic_quantize=True)
     exporter._compile_flags_file = lambda: path
+    exporter.dynamic_quantize_models()
     exporter.export_torq()
     assert calls[-1] == ["--v221", "--b"]
 
@@ -333,3 +376,57 @@ def test_compile_driver_loads_flags_from_model_dir(tmp_path, monkeypatch):
                                       "--compile-flags", "--a", "--user"])
     tc.main()
     assert compile_calls[1] == ["--a", "--a", "--user"]
+
+
+def test_compile_rejects_tflite_before_creating_output_directory(tmp_path, monkeypatch, capsys):
+    import sys
+
+    import torq.utils.compile as tc
+
+    model = tmp_path / "model.tflite"
+    model.touch()
+    output = tmp_path / "compiled"
+    with pytest.raises(ValueError, match=r"Unsupported model type '\.tflite'"):
+        tc.export_torq(model, output)
+
+    monkeypatch.setattr(sys, "argv", ["compile.py", str(model), "-o", str(output / "model.vmfb")])
+    with pytest.raises(SystemExit) as error:
+        tc.main()
+    assert error.value.code == 2
+    assert "Unsupported model type '.tflite'" in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_explicit_compiler_pin_compiles_with_the_binary(monkeypatch, tmp_path):
+    """--compiler-path / TORQ_COMPILER_PATH pin the compiler that actually
+    compiles: the Python API (which always uses its own bundled compiler) is
+    bypassed, so preflight, version checks and compilation resolve to the
+    same binary."""
+    import torq.utils.compile as tc
+
+    api_calls, bin_calls = [], []
+
+    class FakeAPI:
+        def compile_file(self, *a, **k):
+            api_calls.append(a)
+            return b""
+
+    monkeypatch.setattr(tc, "TORQ_C_PYAPI", True)
+    monkeypatch.setattr(tc, "torq_c", FakeAPI())
+    monkeypatch.setattr(tc.subprocess, "check_output", lambda cmd, **k: bin_calls.append(cmd))
+    mlir, out = tmp_path / "model.mlir", tmp_path / "model.vmfb"
+
+    # No pin: the Python API compiles, as before.
+    tc.compile_mlir_for_vm(mlir, out)
+    assert len(api_calls) == 1 and not bin_calls
+
+    # Explicit pin: the binary compiles, with the flags.
+    tc.compile_mlir_for_vm(mlir, out, compiler_path="/opt/torq-compile", compiler_args=["--a"])
+    assert len(api_calls) == 1
+    assert bin_calls[-1][:4] == ["/opt/torq-compile", str(mlir), "-o", str(out)]
+    assert "--a" in bin_calls[-1]
+
+    # Env pin: same.
+    monkeypatch.setenv("TORQ_COMPILER_PATH", "/env/torq-compile")
+    tc.compile_mlir_for_vm(mlir, out)
+    assert len(api_calls) == 1 and bin_calls[-1][0] == "/env/torq-compile"

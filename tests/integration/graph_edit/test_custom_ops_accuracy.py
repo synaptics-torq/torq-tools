@@ -300,16 +300,17 @@ def test_group_query_attention_matches_reference():
     np.testing.assert_allclose(got_pv, ref_pv, rtol=1e-4, atol=1e-5)
 
 
-def test_group_query_attention_chunk_matches_reference():
+@pytest.mark.parametrize("symbolic", [False, True])
+def test_group_query_attention_chunk_matches_reference(symbolic):
     """Batched prefill: each query/key row is rotated by its own position."""
     rng = np.random.default_rng(3)
     B, S = 1, 2                     # S == chunk_len
     nh, kvh, hd = 6, 2, 4           # group 3 != S, so row/group mix-ups show
-    past_len = 2
+    past_len = 300 if symbolic else 2
     pos_start = past_len            # seqlen_k = chunk start position
     scale = 1.0 / (hd ** 0.5)
 
-    max_seq = 8
+    max_seq = 1024 if symbolic else 8
     inv_freq = np.array([0.5, 0.2], dtype=np.float32)      # length hd//2
     j = np.arange(max_seq, dtype=np.float32)[:, None]
     cos_cache = np.cos(j * inv_freq).astype(np.float32)     # (max_seq, hd//2)
@@ -357,22 +358,44 @@ def test_group_query_attention_chunk_matches_reference():
         opset=OPSET,
     )
     ReplaceGroupQueryAttention(
-        g, "test", num_heads=nh, kv_num_heads=kvh, head_dim=hd, chunk_len=S
+        g, "test", num_heads=nh, kv_num_heads=kvh, head_dim=hd, chunk_len=None if symbolic else S
     ).transform(gqa)
 
-    feeds = {
-        "q": q_val, "k": k_val, "v": v_val,
-        "past_key": pk_val, "past_value": pv_val, "seqlen_k": slk_val,
-        "attn_bias": bias_val,
-    }
-    actual = _run(g, feeds)
-    ref_attn, ref_pk, ref_pv = _gqa_reference(
-        q_val, k_val, v_val, pk_val, pv_val,
-        cos_cache, sin_cache, [pos_start + t for t in range(S)], nh, kvh, hd, scale,
-        bias=bias_val,
-    )
+    if symbolic:
+        for inp in (q, k, v):
+            inp.shape[1] = "sequence_length"
+        bias.shape[2:] = ["sequence_length", "total_sequence_length"]
+        from torq.graph_edit.edits import PrecomputeRotaryTables
+        g = gs.import_onnx(onnx.shape_inference.infer_shapes(gs.export_onnx(g)))
+        edit = PrecomputeRotaryTables(g, "test", max_seq)
+        for node in list(g.nodes):
+            if edit.match(node):
+                edit.transform(node)
+        assert all(node.op not in ("Sin", "Cos") or not node.outputs for node in g.nodes)
 
-    got_attn, got_pk, got_pv = list(actual.values())
-    np.testing.assert_allclose(got_attn, ref_attn, rtol=1e-4, atol=1e-5)
-    np.testing.assert_allclose(got_pk, ref_pk, rtol=1e-4, atol=1e-5)
-    np.testing.assert_allclose(got_pv, ref_pv, rtol=1e-4, atol=1e-5)
+    # One symbolic graph serves decode (S=1) and every chunk size.
+    for size in (1, 3, 7, 12) if symbolic else (S,):
+        if size != S:
+            q_val = rng.standard_normal((B, size, nh * hd)).astype(np.float32)
+            k_val = rng.standard_normal((B, size, kvh * hd)).astype(np.float32)
+            v_val = rng.standard_normal((B, size, kvh * hd)).astype(np.float32)
+            total = past_len + size
+            bias_val = np.where(
+                np.arange(total)[None, :] <= past_len + np.arange(size)[:, None], 0, -1e9,
+            ).astype(np.float32).reshape(B, 1, size, total)
+        feeds = {
+            "q": q_val, "k": k_val, "v": v_val,
+            "past_key": pk_val, "past_value": pv_val, "seqlen_k": slk_val,
+            "attn_bias": bias_val,
+        }
+        actual = _run(g, feeds)
+        ref_attn, ref_pk, ref_pv = _gqa_reference(
+            q_val, k_val, v_val, pk_val, pv_val,
+            cos_cache, sin_cache, [pos_start + t for t in range(size)], nh, kvh, hd, scale,
+            bias=bias_val,
+        )
+
+        got_attn, got_pk, got_pv = list(actual.values())
+        np.testing.assert_allclose(got_attn, ref_attn, rtol=1e-4, atol=1e-5, err_msg=f"S={size}")
+        np.testing.assert_allclose(got_pk, ref_pk, rtol=1e-4, atol=1e-5, err_msg=f"S={size}")
+        np.testing.assert_allclose(got_pv, ref_pv, rtol=1e-4, atol=1e-5, err_msg=f"S={size}")

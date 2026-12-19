@@ -2,7 +2,7 @@
 
 See the [model export guide](../README.md) for setup, common flags, compiler configuration, output variants and cache behavior.
 
-Export pipeline for **Qwen3-0.6B** and **Qwen2.5-0.5B-Instruct**. One command converts the Hugging Face model to a static, INT4 weight-quantized model and compiles it to Torq VMFBs.
+Export pipeline for **Qwen3-0.6B** and **Qwen2.5-0.5B-Instruct**. One command converts the Hugging Face model to an INT4 weight-quantized model and compiles it to Torq VMFBs.
 
 ## Models
 
@@ -21,7 +21,7 @@ torq-export-model qwen -s qwen2.5-0.5b-instruct
 The command does these steps:
 
 1. It exports the Hugging Face model to ONNX with optimum.
-2. It makes a static single-token decoder with a 256-slot KV cache.
+2. It makes a static decoder with a 256-slot KV cache for Qwen3 or a 2048-slot KV cache for Qwen2.5. Compile runs give it a symbolic token count for batched prefill. Use `--no-batch-prefill` for a single-token decoder.
 3. It moves the token embeddings to the host (`token_embeddings.npy`), trims the output vocabulary to Latin text, punctuation and digits (`token_id_lut.npy`) and writes the LM head as a separate model.
 4. It uses read-only KV caches and outputs only the new token's cache rows (see [Read-only KV cache](../README.md#read-only-kv-cache)).
 5. It quantizes all MatMul weights of the transformer and the LM head to INT4 `DequantizeLinear` (block size 32, fp32 ONNX scales). The INT4 weights come from GPTQ, downloaded from the `gptq/` folder of the Torq model repository.
@@ -54,19 +54,20 @@ Use the `-s` value with the same architecture as `<hf-repo>`. Without `--gptq-ch
 - `--torq-disable-slicing`: the models are compiled without LinalgSlicing.
 - `--torq-prefetch-algorithm=stream-schedule`: overlaps weight transfers with computation, increasing overall throughput.
 - `--torq-dma-in-mtu=6 --torq-dma-out-mtu=6`: DMA burst length of 64 beats (default MTU 4, 16 beats). Longer bursts increase the DDR throughput and improves decode tok/s.
-- `--torq-max-nss-programs-size=12582912` (transformer only): sets the transformer program-size budget (about 11 MB).
+- `--torq-max-nss-programs-size=12582912` sets a 12 MiB program budget for the single-token transformer. Symbolic decoders use the [batch-prefill budget](../README.md#batched-prefill).
 
 ## Model-specific export flags
 
 | Flag | Description |
 |---|---|
 | `-s, --model-size` | Model to export (see [Models](#models)) |
+| `-c, --context-length N` | Override the KV-cache capacity derived from the source model configuration |
 | `--split-model` | Also split the transformer into Part A and Part B |
 
 ## Output layout
 
 ```text
-models/<hf-repo>/export/torq/quantized/static/
+models/<hf-repo>/export/onnx/quantized/static/compiled/
     transformer.vmfb
     lm_head.vmfb.trim
     token_embeddings.npy
@@ -74,7 +75,7 @@ models/<hf-repo>/export/torq/quantized/static/
     tokenizer.json, tokenizer_config.json, config.json, generation_config.json
 ```
 
-The [torq-examples](https://github.com/synaptics-torq/torq-examples) `qwen3` and `qwen2_5` demos run this directory.
+The [torq-examples](https://github.com/synaptics-torq/torq-examples) `qwen3` and `qwen2_5` demos run the compiled bundle.
 
 ## Split model
 
@@ -88,43 +89,17 @@ LM head: separate
 
 The split runtime is intended for memory-constrained Torq targets.
 
-The `--split-vmfb-dir` inference option expects a self-contained directory containing the split VMFBs and required runtime assets.
+Symbolic [batched prefill](../README.md#batched-prefill) uses an unpartitioned decoder with optional split LM head. `--split-model` disables batched prefill and rejects `--batch-prefill-sizes`.
 
 ## Inference
 
-Run a split Qwen runtime with:
+Run an exported ONNX decoder with one or more prompts.
 
 ```sh
 torq-infer-model qwen \
-    --split-vmfb-dir /path/to/static \
-    --max-gen-tokens 256 \
-    "What is machine learning?"
-```
-
-Multiple prompts can be supplied:
-
-```sh
-torq-infer-model qwen \
-    --split-vmfb-dir /path/to/static \
-    --max-gen-tokens 256 \
+    -m /path/to/transformer.onnx \
+    --context-length 256 \
     "What is machine learning?" \
     "Explain neural networks."
 ```
 
-Equivalent module form:
-
-```sh
-python -m src.torq.models.infer_model qwen \
-    --split-vmfb-dir /path/to/static \
-    --max-gen-tokens 256 \
-    "What is machine learning?"
-```
-
-For a single Qwen VMFB, use `--model`:
-
-```sh
-torq-infer-model qwen \
-    -m /path/to/model.vmfb \
-    --max-gen-tokens 256 \
-    "Hello"
-```

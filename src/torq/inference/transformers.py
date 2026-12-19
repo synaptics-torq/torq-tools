@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .runners import InferenceRunner
+from .runners import InferenceRunner, ORTInferenceRunner
 
 
 @dataclass(frozen=True)
@@ -32,7 +32,7 @@ class DecoderOnlyRunner(ABC):
         model: InferenceRunner,
         config: DecoderOnlyConfig,
         max_prompt_tokens: int | None,
-        max_gen_tokens: int | None,
+        token_limit: int | None,
         tokenizer,
         sys_prompt: str | None,
         *,
@@ -42,11 +42,11 @@ class DecoderOnlyRunner(ABC):
         self._logger = logging.getLogger(self.__class__.__name__)
         self._model = model
         self._max_prompt_tokens = max_prompt_tokens
-        self._max_gen_tokens = max_gen_tokens
+        self._token_limit = token_limit
         self._tokenizer = tokenizer
         self._sys_prompt = sys_prompt
         self._max_total_tokens = self._calc_max_total_tokens(
-            self._max_prompt_tokens, self._max_gen_tokens
+            self._max_prompt_tokens, self._token_limit
         )
         self._max_user_tokens: int | None = None
         self._temperature = temperature
@@ -105,16 +105,24 @@ class DecoderOnlyRunner(ABC):
             cache = self._kv_cache[k]
             ring = k in self._ring_caches
             rows_axis = next((a for a, (n, c) in enumerate(zip(v.shape, cache.shape)) if n < c), None)
-            if rows_axis is None and ring:
-                # A chunk that fills a whole ring has the cache's shape.
-                rows_axis = row_axis
+            if ring:
+                rows_axis = row_axis if row_axis is not None else 1
             if rows_axis is None:
                 self._kv_cache[k] = v
             else:
                 # Read-only KV cache graphs output only the new rows.
                 index = [slice(None)] * cache.ndim
                 length, count = cache.shape[rows_axis], v.shape[rows_axis]
-                offset = start_pos % length if ring else start_pos
+                if ring and count > length and getattr(self, "_batch_prefill_sizes", ()):
+                    # Only the final capacity rows survive a chunk larger than the ring.
+                    source = [slice(None)] * v.ndim
+                    source[rows_axis] = slice(count - length, count)
+                    v = v[tuple(source)]
+                    start_pos_for_cache = start_pos + count - length
+                    count = length
+                else:
+                    start_pos_for_cache = start_pos
+                offset = start_pos_for_cache % length if ring else start_pos
                 if start_pos < 0 or count > length or (offset + count > length and not ring):
                     raise ValueError("KV cache write exceeds capacity")
                 first = min(count, length - offset)
@@ -132,15 +140,15 @@ class DecoderOnlyRunner(ABC):
     def _stop_decoding(self, next_token: int, gen_tokens: list[int]) -> bool: ...
 
     @abstractmethod
-    def _run(self, input: list[int], max_gen_tokens: int | None = None) -> list[int]: ...
+    def _run(self, input: list[int], token_limit: int | None = None) -> list[int]: ...
 
     @abstractmethod
     def _tokenize_input(self, input: str, role: str | None = None) -> list[int]: ...
 
     @staticmethod
-    def _calc_max_total_tokens(max_prompt_tokens: int | None, max_gen_tokens: int | None) -> int | None:
-        if isinstance(max_prompt_tokens, (int, float)) and isinstance(max_gen_tokens, (int, float)):
-            return int(max_prompt_tokens + max_gen_tokens)
+    def _calc_max_total_tokens(max_prompt_tokens: int | None, token_limit: int | None) -> int | None:
+        if isinstance(max_prompt_tokens, (int, float)) and isinstance(token_limit, (int, float)):
+            return int(max_prompt_tokens + token_limit)
         return None
 
     def _reset_cache(self):
@@ -188,13 +196,13 @@ class DecoderOnlyRunner(ABC):
         return int(np.random.choice(keep, p=kept_probs))
 
     def _prefill_prompt(self, prompt_tokens: list[int], start_seq_len: int = 0) -> tuple[int, int]:
-        num_tokens_gen = start_seq_len
+        position = start_seq_len
         next_token: int | None = None
         for token in prompt_tokens:
-            next_token, cache = self._llm_step(token, num_tokens_gen)
-            self._update_cache(cache, num_tokens_gen)
-            num_tokens_gen += 1
-        return next_token, num_tokens_gen
+            next_token, cache = self._llm_step(token, position)
+            self._update_cache(cache, position)
+            position += 1
+        return next_token, position
 
     def _prepare_run_input_tokens(self, input: str) -> list[int]:
         return self._tokenize_input(input, "user")
@@ -202,11 +210,12 @@ class DecoderOnlyRunner(ABC):
     def _warmup_tokens(self) -> list[int]:
         return self._tokenize_input(self._sys_prompt, "system")
 
-    def run(self, input: str, max_gen_tokens: int | None = None, *, skip_special_tokens: bool = True) -> str:
+    def run(self, input: str, token_limit: int | None = None, *, skip_special_tokens: bool = True) -> str:
+        """Run with an optional static context limit or dynamic new-token limit."""
         self._reset_cache()
         inp_tokens = self._prepare_run_input_tokens(input)
         st = time.perf_counter_ns()
-        out_tokens = self._run(inp_tokens, max_gen_tokens)
+        out_tokens = self._run(inp_tokens, token_limit)
         output = self._tokenizer.decode(out_tokens, skip_special_tokens=skip_special_tokens)
         et = time.perf_counter_ns()
         self._infer_times.append(et - st)
@@ -250,7 +259,7 @@ class DynamicDecoderOnlyRunner(DecoderOnlyRunner):
         model: InferenceRunner,
         config: DecoderOnlyConfig,
         max_prompt_tokens: int | None,
-        max_gen_tokens: int | None,
+        max_new_tokens: int | None,
         tokenizer,
         sys_prompt: str | None,
         *,
@@ -263,7 +272,7 @@ class DynamicDecoderOnlyRunner(DecoderOnlyRunner):
             model,
             config,
             max_prompt_tokens,
-            max_gen_tokens,
+            max_new_tokens,
             tokenizer,
             sys_prompt,
             temperature=temperature,
@@ -296,14 +305,14 @@ class DynamicDecoderOnlyRunner(DecoderOnlyRunner):
     def _run(
         self,
         inp_tokens: list[int],
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
     ) -> list[int]:
-        self._max_gen_tokens = max_gen_tokens or self._max_gen_tokens
+        max_new_tokens = max_new_tokens or self._token_limit
         inp_tokens = self._format_input_tokens(inp_tokens)
         next_token, curr_seq_len = self._prefill_prompt(inp_tokens, start_seq_len=self._warmup_len)
         gen_tokens = [next_token]
         while next_token not in self._eos_token_ids and not self._stop_decoding(next_token, gen_tokens):
-            if isinstance(self._max_gen_tokens, int) and len(gen_tokens) >= self._max_gen_tokens:
+            if isinstance(max_new_tokens, int) and len(gen_tokens) >= max_new_tokens:
                 self._logger.warning("Max generation tokens reached, stopping early")
                 break
             next_token, cache = self._llm_step(next_token, curr_seq_len)
@@ -320,7 +329,7 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         model: InferenceRunner,
         config: DecoderOnlyConfig,
         max_prompt_tokens: int,
-        max_gen_tokens: int,
+        context_length: int,
         tokenizer,
         sys_prompt: str | None,
         *,
@@ -344,24 +353,29 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
             raise ValueError(f"prefill_size must be positive, got {prefill_size}")
         self._prefill_model = prefill_model
         self._prefill_size = prefill_size
+        self._batch_prefill_sizes = batch_prefill_sizes(model)
+        if self._batch_prefill_sizes and prefill_model is not None:
+            raise ValueError("one-function batch prefill cannot use a companion prefill model")
         self._hidden_states_name = hidden_states_name
+        # Per-call token limits leave the KV cache capacity unchanged.
+        self._context_length = context_length
         super().__init__(
             model,
             config,
             max_prompt_tokens,
-            max_gen_tokens,
+            context_length,
             tokenizer,
             sys_prompt,
             temperature=temperature,
             top_p=top_p,
         )
 
-    def _kv_cache_zeros(self, name: str, dtype=np.float32) -> np.ndarray:
+    def _kv_cache_zeros(self, name: str) -> np.ndarray:
         """Zeros in the shape of the model's ``name`` cache input; time-major combined K/V if unknown."""
         shape = self._model.input_shapes.get(name)
         if shape is None:
-            shape = [1, self._max_gen_tokens, 2 * self._n_kv_heads, self._head_dim]
-        return np.zeros(shape, dtype=dtype)
+            shape = [1, self._context_length, 2 * self._n_kv_heads, self._head_dim]
+        return np.zeros(shape, dtype=np.float32)
 
     def _init_cache(self) -> dict[str, np.ndarray]:
         if self._combined_kv_io:
@@ -371,7 +385,7 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
             }
         return {
             f"past_key_values.{i}.{typ}": np.zeros(
-                [1, self._n_kv_heads, self._max_gen_tokens, self._head_dim],
+                [1, self._n_kv_heads, self._context_length, self._head_dim],
                 dtype=np.float32,
             )
             for i in range(self._n_layers)
@@ -383,7 +397,8 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         model: InferenceRunner,
         tokens: list[int],
         curr_seq_len: int,
-    ) -> tuple[int, list[np.ndarray]]:
+        sample: bool = True,
+    ) -> tuple[int | None, list[np.ndarray]]:
         token_ids = np.asarray(tokens, dtype=np.int64)
         if isinstance(self._token_embeddings, np.ndarray):
             inputs = {
@@ -399,10 +414,12 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
             **self._kv_cache,
         })
         logits, *cache = model.infer(inputs)
+        if not sample:
+            return None, cache
         if self._lm_head is not None:
             # With a split LM head the first output is the hidden state, not
             # logits; run it through the standalone head to get the logits.
-            logits = self._lm_head.infer({self._hidden_states_name: logits})[0]
+            logits = self._lm_head.infer({self._hidden_states_name: logits[:, -1:]})[0]
         next_token = self.sample_next_token(logits[0, -1])
         if self._token_id_lut is not None:
             if next_token >= len(self._token_id_lut):
@@ -414,9 +431,23 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
         return next_token, cache
 
     def _llm_step(self, token: int, curr_seq_len: int) -> tuple[int, list[np.ndarray]]:
+        if self._batch_prefill_sizes and (curr_seq_len < 0 or (self._context_length is not None and curr_seq_len >= self._context_length)):
+            raise ValueError("decode exceeds the decoder context capacity")
         return self._llm_tokens_step(self._model, [token], curr_seq_len)
 
     def _prefill_prompt(self, prompt_tokens: list[int], start_seq_len: int = 0) -> tuple[int, int]:
+        if self._batch_prefill_sizes:
+            if start_seq_len < 0 or (self._context_length is not None and start_seq_len + len(prompt_tokens) > self._context_length):
+                raise ValueError("prompt exceeds the decoder context capacity")
+            position, consumed, next_token = start_seq_len, 0, None
+            while consumed < len(prompt_tokens):
+                size = max(s for s in self._batch_prefill_sizes if s <= len(prompt_tokens) - consumed)
+                next_token, cache = self._llm_tokens_step(self._model, prompt_tokens[consumed:consumed + size], position,
+                                                          sample=consumed + size == len(prompt_tokens))
+                self._update_cache(cache, position)
+                consumed += size
+                position += size
+            return next_token, position
         if self._prefill_model is None or self._prefill_size is None:
             return super()._prefill_prompt(prompt_tokens, start_seq_len)
 
@@ -444,16 +475,16 @@ class StaticDecoderOnlyRunner(DecoderOnlyRunner):
     def _run(
         self,
         inp_tokens: list[int],
-        max_gen_tokens: int | None = None,
+        token_limit: int | None = None,
     ) -> list[int]:
-        if isinstance(max_gen_tokens, int) and 0 <= max_gen_tokens < self._max_gen_tokens:
-            self._max_gen_tokens = max_gen_tokens
+        if not isinstance(token_limit, int) or token_limit < 0 or token_limit > self._token_limit:
+            token_limit = self._token_limit
         inp_tokens = self._format_input_tokens(inp_tokens)
         next_token, curr_seq_len = self._prefill_prompt(inp_tokens, start_seq_len=self._warmup_len)
         gen_tokens = [next_token]
         while next_token not in self._eos_token_ids and not self._stop_decoding(next_token, gen_tokens):
-            if curr_seq_len >= self._max_gen_tokens:
-                self._logger.warning("Max generation tokens reached, stopping early")
+            if curr_seq_len >= token_limit:
+                self._logger.warning("Context limit reached, stopping early")
                 break
             next_token, cache = self._llm_step(next_token, curr_seq_len)
             self._update_cache(cache, curr_seq_len)
@@ -764,6 +795,17 @@ class StaticEncoderDecoderRunner(EncoderDecoderRunner):
 
         self._infer_times.append(time.time() - st)
         return np.array([tokens])
+
+
+def batch_prefill_sizes(model: InferenceRunner | None) -> tuple[int, ...]:
+    """Return the validation chunk sizes for symbolic ONNX."""
+    if isinstance(model, ORTInferenceRunner) and any(
+        len(shape) > 1 and not isinstance(shape[1], int)
+        for name, shape in model.input_shapes.items()
+        if name in ("input_ids", "token_embedding", "inputs_embeds")
+    ):
+        return (1, 3, 8)
+    return ()
 
 
 def find_single_data_file(

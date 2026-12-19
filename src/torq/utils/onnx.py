@@ -186,10 +186,6 @@ def add_onnx_args(
         )
 
 
-# Default N for --batch-prefill (the LLM lower-TTFT prefill export).
-DEFAULT_BATCH_PREFILL = 64
-
-
 def add_decoder_args(
     parser: argparse.ArgumentParser,
     *,
@@ -201,7 +197,7 @@ def add_decoder_args(
 ):
     """Args shared by exporters with a decoder component: the
     ``-s/--model-size`` selector (every model family) and, for LLM decoders,
-    the lower-TTFT ``--split-lm-head`` / ``--batch-prefill`` options.
+    the LM head and batch prefill options.
 
     Defined here (not in each model's ``__init__.py``) so their defaults
     change in one place, like the other shared export args.
@@ -223,13 +219,14 @@ def add_decoder_args(
             help="Split the final LM head into lm_head.onnx; the main model is then exported as transformer.onnx and outputs hidden states (default: %(default)s)"
         )
     if batch_prefill:
-        parser.add_argument(
-            "--batch-prefill",
-            type=int,
-            default=DEFAULT_BATCH_PREFILL,
-            metavar="N",
-            help="Also export transformer_prefill.onnx with a fixed N-token prefill (default: %(default)s; pass 0 to disable)"
-        )
+        from ..model_export.prefill import parse_prefill_sizes
+        # Reject legacy --batch-prefill N instead of treating it as an abbreviated sizes flag.
+        parser.allow_abbrev = False
+        prefill = parser.add_mutually_exclusive_group()
+        prefill.add_argument("--no-batch-prefill", dest="batch_prefill", action="store_false",
+                             help="Export a single-token decoder")
+        prefill.add_argument("--batch-prefill-sizes", type=parse_prefill_sizes, metavar="S1,S2,...",
+                             help="Override release or probed chunk sizes. Decode size 1 is included.")
 
 
 def add_llm_args(
@@ -238,19 +235,20 @@ def add_llm_args(
     model_name: str,
     model_sizes: list[str] | None = None,
     default_model_size: str | None = None,
-    max_gen_tokens: int,
+    context_length: int | None,
     instruct: bool = False,
     split_lm_head: bool = False,
     batch_prefill: bool = False,
 ):
-    """LLM export args: ``-t/--max-gen-tokens`` and optional
+    """LLM export args: ``-c/--context-length`` and optional
     ``--instruct-model`` on top of the shared decoder args."""
+    default_context = "depends on source model" if context_length is None else "%(default)s"
     parser.add_argument(
-        "-t",
-        "--max-gen-tokens",
+        "-c",
+        "--context-length",
         type=int,
-        default=max_gen_tokens,
-        help="Maximum number of tokens to generate (default: %(default)s)",
+        default=context_length,
+        help=f"Static decoder context capacity (default: {default_context})",
     )
     if instruct:
         parser.add_argument(
@@ -267,6 +265,24 @@ def add_llm_args(
         split_lm_head=split_lm_head,
         batch_prefill=batch_prefill,
     )
+
+
+def add_llm_infer_token_args(parser: argparse.ArgumentParser) -> None:
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--context-length", type=int, help="Exported context capacity for static models")
+    limits.add_argument("--max-new-tokens", type=int, help="Maximum generated tokens for dynamic models")
+
+
+def llm_infer_token_limit(args: argparse.Namespace) -> int | None:
+    if args.dynamic_model:
+        if args.context_length is not None:
+            raise ValueError("--context-length requires a static model")
+        return args.max_new_tokens
+    if args.max_new_tokens is not None:
+        raise ValueError("--max-new-tokens requires --dynamic-model")
+    if args.context_length is None or args.context_length < 1:
+        raise ValueError("A positive --context-length is required for static models")
+    return args.context_length
 
 
 def validate_onnx_source_dir(
@@ -489,12 +505,13 @@ def _set_external_data(tensor: onnx.TensorProto, **entries: str) -> None:
 
 
 def load_onnx_lazy(path: str | os.PathLike) -> onnx.ModelProto:
-    """Load ``path`` without reading its external data.
+    """Load external weights lazily, keeping integer controls inline.
 
     External tensors keep pointing into their data file, tagged with its
     directory (onnx's ``basepath`` key). ``gs.import_onnx`` wraps them in
     ``LazyValues``, so graph edits only read the weights they touch, and
-    ``save_onnx`` copies the rest file-to-file. Inline models load as usual.
+    ``save_onnx`` copies the rest file-to-file. INT32/INT64 initializers are
+    loaded inline because ONNX shape inference cannot read external controls.
     """
     path = Path(path).absolute()
     model = onnx.load(str(path), load_external_data=False)
@@ -503,6 +520,10 @@ def load_onnx_lazy(path: str | os.PathLike) -> onnx.ModelProto:
             entries = {e.key: e.value for e in tensor.external_data}
             entries["basepath"] = str(path.parent)
             _set_external_data(tensor, **entries)
+            if tensor.data_type in (onnx.TensorProto.INT32, onnx.TensorProto.INT64):
+                tensor.raw_data = _read_external_data(tensor)
+                del tensor.external_data[:]
+                tensor.ClearField("data_location")
     # Constant-node values are small: load them inline.
     for tensor in _get_attribute_tensors(model):
         if uses_external_data(tensor):
