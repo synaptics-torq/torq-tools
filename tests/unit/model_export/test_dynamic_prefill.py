@@ -74,41 +74,41 @@ def test_decoder_flags_config_and_companion_scope(tmp_path, monkeypatch):
     ]
 
 
-def test_onnx_only_explicit_sizes_and_conflicts():
+def test_no_batch_prefill_skips_compiler_check():
+    export = SimpleNamespace(_static_models=True)
+    configure_batch_prefill(export, SimpleNamespace(batch_prefill=False, batch_prefill_sizes=None, skip_torq=False))
+    assert not export._symbolic_prefill
+
+
+def test_onnx_only_requires_explicit_sizes_for_batch_prefill():
     export = SimpleNamespace(_static_models=True, _context_length=16)
-    args = SimpleNamespace(batch_prefill=None, batch_prefill_sizes=(1, 8), skip_torq=True, compiler_path=None)
+    args = SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=True)
+    configure_batch_prefill(export, args)
+    assert not export._symbolic_prefill
+    args.batch_prefill_sizes = (1, 8)
     configure_batch_prefill(export, args)
     assert export._symbolic_prefill
     assert export._batch_prefill_sizes == (1, 8)
-    args.batch_prefill = False
-    with pytest.raises(ValueError, match="conflicts"):
-        configure_batch_prefill(export, args)
-    args.batch_prefill_sizes = None
-    configure_batch_prefill(export, args)
-    assert not export._symbolic_prefill
-    args.batch_prefill = True
-    with pytest.raises(ValueError):
-        configure_batch_prefill(export, args)
 
 
-def test_split_decoder_default_falls_back_but_explicit_request_fails(caplog):
-    export = SimpleNamespace(_static_models=True, _split_model=True, _context_length=16)
-    args = SimpleNamespace(batch_prefill=None, batch_prefill_sizes=None, skip_torq=False, compiler_path=None)
+@pytest.mark.parametrize("static, split, error", [(True, True, "one decoder"), (False, False, "decoder conversion")])
+def test_incompatible_exports_reject_explicit_sizes(static, split, error):
+    export = SimpleNamespace(_static_models=static, _split_model=split, _context_length=16)
+    args = SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=False)
     configure_batch_prefill(export, args)
     assert not export._symbolic_prefill
-    assert "disabled for --split-model" in caplog.text
-    args.batch_prefill = True
-    with pytest.raises(ValueError, match="one decoder"):
+    args.batch_prefill_sizes = (1, 8)
+    with pytest.raises(ValueError, match=error):
         configure_batch_prefill(export, args)
 
 
 def test_unsupported_compiler_default_falls_back_but_explicit_request_fails(tmp_path, caplog):
     export = SimpleNamespace(_static_models=True, _context_length=16)
     for compiler in (tmp_path / "missing", "true"):  # not runnable; runs without the flag
-        args = SimpleNamespace(batch_prefill=None, batch_prefill_sizes=None, skip_torq=False, compiler_path=compiler)
+        args = SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=False, compiler_path=compiler)
         configure_batch_prefill(export, args)
         assert not export._symbolic_prefill
-        args.batch_prefill = True
+        args.batch_prefill_sizes = (1, 8)
         with pytest.raises(ValueError, match="--torq-batch-sizes"):
             configure_batch_prefill(export, args)
     assert "Batch prefill is disabled" in caplog.text
@@ -125,8 +125,9 @@ def test_automatic_probe_uses_final_path_target_and_flags(tmp_path, monkeypatch)
 
     monkeypatch.setattr("torq.model_export.prefill_sizes.recommend", recommend)
     path = tmp_path / "converted.onnx"
-    export = SimpleNamespace(_symbolic_prefill=True, _batch_prefill_sizes=(), _context_length=16,
+    export = SimpleNamespace(_static_models=True, _context_length=16,
                              _models_dir=tmp_path, _export_paths={"model": path})
+    configure_batch_prefill(export, SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=False, compiler_path=None))
     flags = ["--torq-hw=SR200", "--torq-max-nss-programs-size=12582912", "--torq-convert-dtypes"]
     result = decoder_compile_flags(export, flags, "model")
     assert calls[0][0] == path
@@ -138,9 +139,11 @@ def test_automatic_probe_uses_final_path_target_and_flags(tmp_path, monkeypatch)
     assert not any(flag.startswith("--torq-max-nss-programs-size") for flag in result)
 
 
-def test_release_profile_applies_budget_and_only_defaults_decoder_sizes(tmp_path, monkeypatch):
+def test_release_profile_applies_budget_and_only_defaults_decoder_sizes(monkeypatch):
     monkeypatch.setattr("torq.model_export.prefill.check_batch_prefill_compiler", lambda _: None)
-    export = SimpleNamespace(_symbolic_prefill=True, _batch_prefill_sizes=())
+    export = SimpleNamespace(_static_models=True, _context_length=2048)
+    args = SimpleNamespace(batch_prefill=True, batch_prefill_sizes=None, skip_torq=False, compiler_path=None)
+    configure_batch_prefill(export, args)
     budget = "--torq-max-nss-programs-size=402653184"
     sizes = "--torq-batch-sizes=1,4,18,126"
     profile = {"common": [budget], "decoder": [sizes]}
@@ -149,21 +152,11 @@ def test_release_profile_applies_budget_and_only_defaults_decoder_sizes(tmp_path
     assert decoder_compile_flags(export, inherited, "model", profile=profile) == [budget, binding, sizes]
     assert decoder_compile_flags(export, [], "lm_head", profile=profile) == [budget]
 
-    export._batch_prefill_sizes = (1, 8)
+    args.batch_prefill_sizes = (1, 8)
+    configure_batch_prefill(export, args)
     user_flags = ["--torq-max-nss-programs-size=67108864"]
     assert decoder_compile_flags(export, inherited + user_flags, "model", user_flags=user_flags, profile=profile) == [
         *user_flags, binding, "--torq-batch-sizes=1,8",
-    ]
-
-    export._batch_prefill_sizes = ()
-    export._probe_batch_prefill = True
-    export._export_paths = {"model": tmp_path / "transformer.onnx"}
-    export._context_length = 2048
-    export._models_dir = tmp_path
-    monkeypatch.setattr("torq.model_export.prefill._resolve_compiler", lambda _: "compiler")
-    monkeypatch.setattr("torq.model_export.prefill_sizes.recommend", lambda *_args, **_kwargs: SimpleNamespace(chosen=(8,)))
-    assert decoder_compile_flags(export, inherited, "model", profile=profile) == [
-        budget, binding, "--torq-batch-sizes=1,8",
     ]
 
 

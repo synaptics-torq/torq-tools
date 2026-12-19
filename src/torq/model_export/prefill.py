@@ -72,7 +72,7 @@ def validate_symbolic_decoder(model):
 
 
 def set_batch_prefill(exporter, enabled, sizes):
-    """Select one symbolic decoder and its explicit sizes (none: probe at compile time)."""
+    """Select one symbolic decoder and its explicit sizes (none: use a profile or probe at compile time)."""
     if enabled is not None and type(enabled) is not bool:
         raise ValueError("batch_prefill is boolean; use batch_prefill_sizes for token counts")
     exporter._symbolic_prefill = bool(enabled or sizes)
@@ -89,32 +89,18 @@ def configure_batch_prefill(exporter, args):
     """Resolve CLI defaults before any export directory is modified."""
     if any(flag.split("=", 1)[0] == "--torq-batch-sizes" for flag in getattr(args, "compile_flags", ()) or ()):
         raise ValueError("set batch sizes through --batch-prefill-sizes, not --compile-flags")
-    enabled = getattr(args, "batch_prefill", False)
-    exporter._probe_batch_prefill = enabled is True
-    sizes = getattr(args, "batch_prefill_sizes", None)
-    if enabled is False and sizes:
-        raise ValueError("--no-batch-prefill conflicts with --batch-prefill-sizes")
-    if enabled is None:
-        enabled = bool(sizes) or not args.skip_torq
-        if enabled and not exporter._static_models and not sizes:
-            logging.getLogger(__name__).warning("Batch prefill is disabled for dynamic CPU exports")
-            enabled = False
-        if enabled and getattr(exporter, "_split_model", False) and not sizes:
-            logging.getLogger(__name__).warning("Batch prefill is disabled for --split-model; use --split-lm-head for one symbolic decoder")
-            enabled = False
-    set_batch_prefill(exporter, enabled, sizes)
-    if getattr(args, "view_graph_edits", False):
+    sizes = args.batch_prefill_sizes
+    supported = exporter._static_models and not getattr(exporter, "_split_model", False)
+    set_batch_prefill(exporter, args.batch_prefill and supported and not args.skip_torq, sizes)
+    if not exporter._symbolic_prefill or args.skip_torq or getattr(args, "view_graph_edits", False):
         return
-    if enabled and not sizes and args.skip_torq:
-        raise ValueError("automatic sizing requires compiler probing; provide --batch-prefill-sizes for ONNX-only export")
-    if enabled and (not args.skip_torq or not sizes):
-        try:
-            check_batch_prefill_compiler(args.compiler_path)
-        except ValueError as error:
-            if getattr(args, "batch_prefill", None) is not None or sizes:
-                raise
-            logging.getLogger(__name__).warning("Batch prefill is disabled: %s", error)
-            exporter._symbolic_prefill = False
+    try:
+        check_batch_prefill_compiler(args.compiler_path)
+    except ValueError as error:
+        if sizes:
+            raise
+        logging.getLogger(__name__).warning("Batch prefill is disabled: %s", error)
+        exporter._symbolic_prefill = False
 
 
 def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_flags=(), *, profile=None):
@@ -152,7 +138,7 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
     flags.append(f"{binding_flag}=false")
     if not exporter._batch_prefill_sizes:
         preset = profile.get("decoder", ())
-        if preset and not getattr(exporter, "_probe_batch_prefill", False):
+        if preset:
             logging.getLogger(__name__).info("Using release batch-prefill flags: %s", " ".join(preset))
             return [*flags, *preset]
         # Probe with the flags the decoder is finally compiled with.

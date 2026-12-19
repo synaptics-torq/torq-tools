@@ -28,8 +28,8 @@ A normal run loads or exports source ONNX, makes the model static or prepares a 
 | `--trim-vocab` | Keep selected token groups and safety tokens; emit `token_id_lut.npy` |
 | `--trim-vocab-groups` | Groups to keep: `latin`, `punct`, `digits`, `digits-non-latin`, `other` (default: `latin punct digits`) |
 | `--split-lm-head` / `--no-split-lm-head` | Write `transformer.onnx` (hidden states) and `lm_head.onnx` (hidden states → logits) separately; enabled by default where offered |
-| `--batch-prefill` / `--no-batch-prefill` | Probe sizes for one symbolic decoder, or retain static decode |
-| `--batch-prefill-sizes 1,N,…` | Explicit supported chunk sizes; also enables symbolic ONNX-only export |
+| `--no-batch-prefill` | Export a single-token decoder |
+| `--batch-prefill-sizes 1,N,…` | Override release or probed sizes. Cannot be combined with `--no-batch-prefill` |
 | `--dynamic-models` | Export dynamic CPU models; disable static-only options such as split LM head and batched prefill when required |
 | `--weight-quantization {int4,int8,none}` | Block-size-32 DequantizeLinear MatMul weight quantization; Qwen and Gemma default to INT4 |
 | `--gptq` / `--no-gptq` | Use hosted GPTQ INT4 weights for a supported default source, or round-to-nearest weights |
@@ -102,13 +102,15 @@ python LiquidAI/LiquidAI-LFM2.5/src/infer.py -m /path/to/bundle/transformer.vmfb
     --instruct-model --no-refresh
 ```
 
-Startup logs the active chunk sizes. Use a prompt of at least eight tokens to exercise a batch in this example. Repeat with `--no-batch-prefill` for a single-token comparison on the same VMFB.
+Startup logs the active chunk sizes. Use a prompt of at least eight tokens to exercise a batch in this example. Repeat the board inference command with `--no-batch-prefill` for a single-token comparison on the same VMFB.
 
-For automatic sizing, replace `--batch-prefill-sizes 8,32` with `--batch-prefill`. The [size probe](../model_export/doc/prefill_sizes.md) measures projections from the final decoder graph, can take several minutes on a cold cache, and writes its report under the model directory's `prefill-probes/`. A failed probe asks for explicit sizes. ONNX-only export defaults to static decode. Pass explicit sizes with `--skip-torq` to save symbolic ONNX, then pass the sizes to the compiler if compiling the ONNX separately. Sizes must be distinct positive integers within `--context-length` (the context capacity), with at least one size greater than 1.
+Compiled LLM exports use batched prefill by default. Omit `--batch-prefill-sizes 8,32` to use a matching release profile or probe for sizes if none matches. The [size probe](../model_export/doc/prefill_sizes.md) measures projections from the final decoder graph, can take several minutes on a cold cache, and writes its report under the model directory's `prefill-probes/`. A failed probe asks for explicit sizes.
 
-Use `--no-batch-prefill` to export a static decoder. Use a separate `--models-dir` when keeping both builds, since static and dynamic batch-prefill builds use the same output layout. The former `--batch-prefill N` syntax is now `--batch-prefill-sizes N`. Qwen's `--split-model` is incompatible with batch prefill. `--split-lm-head` is supported.
+ONNX-only exports default to single-token decode. Pass `--skip-torq --batch-prefill-sizes 8,32` to save symbolic ONNX, then pass the sizes to the compiler if compiling the ONNX separately. Sizes must be distinct positive integers within `--context-length` (the context capacity), with at least one size greater than 1.
 
-Use compiler and board runtime wheels from the same release or source revision. The compiler must list `--torq-batch-sizes` in `torq-compile --help`. With compiler 3.0.0, default SL2610 exports use the batch sizes recorded for matching model, precision, and context profiles. Other supported configurations probe automatically. Pass `--batch-prefill` to probe a profiled configuration again. A compiler without batch-size support warns and falls back to static decode unless batch prefill was requested explicitly.
+Use `--no-batch-prefill` for single-token decode. This replaces both `--batch-prefill 0` and `--batch-prefill 1`. For N greater than 1, replace `--batch-prefill N` with `--batch-prefill-sizes N`. Use a separate `--models-dir` when keeping both builds, since static and dynamic batch-prefill builds use the same output layout. Dynamic CPU exports and Qwen's `--split-model` disable batched prefill and reject explicit sizes. `--split-lm-head` is supported.
+
+Use compiler and board runtime wheels from the same release or source revision. For batched prefill, the compiler must list `--torq-batch-sizes` in `torq-compile --help`. Compiler 3.0.0 release profiles cover selected SL2610 split-head exports by model, precision, and context length. Explicit sizes override the recorded sizes. If the compiler lacks batch-size support, the default export warns and falls back to single-token decode. Explicit sizes require compiler support when compiling.
 
 The exporter passes `--torq-batch-sizes=1,...` and `--iree-scheduling-optimize-bindings=false` to the decoder only. The latter protects dynamic state outputs on affected compiler builds. Tiling diagnostics can include rejected candidate layouts. The exporter reports each VMFB path after a successful compile and saves the effective flags for each ONNX component in `compile_flags.json`.
 

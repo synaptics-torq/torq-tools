@@ -132,7 +132,7 @@ torq-export-model <model> --skip-torq
 
 The compiler converts dtypes for the standard exports: each model's validated flags in `compile_flags.json` include `--torq-convert-dtypes`. Use the original FP32 ONNX when testing exporter and sensitivity analysis changes. If the change affects Torq compilation, also run the exporter without `--skip-torq` with `torq-compiler` installed, or point the run at a compiler with `TORQ_COMPILER_PATH` / `--compiler-path`.
 
-The 3.0.0 batch-prefill profiles record the board-tested decoder sizes and compiler overrides by model, precision, and context length. Use `--batch-prefill` to re-probe after changing the graph or compiler flags. Verify the chosen sizes against VMFB reflection on the board before updating a release profile.
+The 3.0.0 batch-prefill profiles record the board-tested decoder sizes and compiler overrides by model, precision, and context length. The exporter uses matching sizes by default and probes when no profile matches. To re-evaluate a profile after changing the graph or compiler flags, run the [standalone probe](src/torq/model_export/doc/prefill_sizes.md) and test its recommendation with `--batch-prefill-sizes`. Verify the chosen sizes against VMFB reflection on the board before updating a release profile.
 
 ### Graph Edit Harness
 

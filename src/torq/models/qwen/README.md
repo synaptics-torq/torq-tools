@@ -89,7 +89,7 @@ LM head: separate
 
 The split runtime is intended for memory-constrained Torq targets.
 
-Symbolic [batched prefill](../README.md#batched-prefill) uses an unpartitioned decoder with optional split LM head. The default falls back to static decode with a warning under `--split-model`; an explicit batch-prefill request rejects that combination.
+Symbolic [batched prefill](../README.md#batched-prefill) uses an unpartitioned decoder with optional split LM head. `--split-model` disables batched prefill and rejects `--batch-prefill-sizes`.
 
 ## Inference
 

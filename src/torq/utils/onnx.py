@@ -197,7 +197,7 @@ def add_decoder_args(
 ):
     """Args shared by exporters with a decoder component: the
     ``-s/--model-size`` selector (every model family) and, for LLM decoders,
-    the lower-TTFT ``--split-lm-head`` / ``--batch-prefill`` options.
+    the LM head and batch prefill options.
 
     Defined here (not in each model's ``__init__.py``) so their defaults
     change in one place, like the other shared export args.
@@ -220,10 +220,13 @@ def add_decoder_args(
         )
     if batch_prefill:
         from ..model_export.prefill import parse_prefill_sizes
-        parser.add_argument("--batch-prefill", action=argparse.BooleanOptionalAction, default=None,
-                            help="Export one symbolic decoder and probe sizes unless explicitly supplied")
-        parser.add_argument("--batch-prefill-sizes", type=parse_prefill_sizes, default=None, metavar="S1,S2,...",
-                            help="Supported token counts; decode size 1 is included (default: release sizes or automatic probing)")
+        # Reject legacy --batch-prefill N instead of treating it as an abbreviated sizes flag.
+        parser.allow_abbrev = False
+        prefill = parser.add_mutually_exclusive_group()
+        prefill.add_argument("--no-batch-prefill", dest="batch_prefill", action="store_false",
+                             help="Export a single-token decoder")
+        prefill.add_argument("--batch-prefill-sizes", type=parse_prefill_sizes, metavar="S1,S2,...",
+                             help="Override release or probed chunk sizes. Decode size 1 is included.")
 
 
 def add_llm_args(

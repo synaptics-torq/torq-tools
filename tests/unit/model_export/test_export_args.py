@@ -24,10 +24,15 @@ def test_split_lm_head_on_and_batch_prefill_default():
     add_decoder_args(parser, model_name="test", split_lm_head=True, batch_prefill=True)
     defaults = parser.parse_args([])
     assert defaults.split_lm_head is True
-    assert defaults.batch_prefill is None
+    assert defaults.batch_prefill is True
     off = parser.parse_args(["--no-split-lm-head", "--no-batch-prefill"])
     assert off.split_lm_head is False
     assert off.batch_prefill is False
+    assert parser.parse_args(["--batch-prefill-sizes", "8,32"]).batch_prefill_sizes == (1, 8, 32)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--no-batch-prefill", "--batch-prefill-sizes", "8"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--batch-prefill", "8"])
 
 
 def test_smollm2_context_default(monkeypatch):
@@ -72,7 +77,7 @@ def test_batch_prefill_preflight_precedes_gptq_download(model, monkeypatch):
     cli = import_module(f"torq.models.{model}.export")
     parser = argparse.ArgumentParser()
     getattr(cli, f"add_{model}_export_args")(parser)
-    args = parser.parse_args(["--batch-prefill"])
+    args = parser.parse_args(["--batch-prefill-sizes", "8"])
     exporter = argparse.Namespace(_static_models=True, _context_length=256)
     monkeypatch.setattr(cli, f"{model.capitalize()}ModelExporter", lambda *args, **kwargs: exporter)
 
