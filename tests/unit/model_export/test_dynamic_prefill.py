@@ -131,6 +131,7 @@ def test_automatic_probe_uses_final_path_target_and_flags(tmp_path, monkeypatch)
     result = decoder_compile_flags(export, flags, "model")
     assert calls[0][0] == path
     assert calls[0][1]["chip"] == "SR200"
+    assert calls[0][1]["exclude_lm_head"]
     # The probe sees the final decoder flags, minus only the chosen sizes.
     assert calls[0][1]["compiler_options"] == result[:-1]
     assert result[-1] == "--torq-batch-sizes=1,3,8"

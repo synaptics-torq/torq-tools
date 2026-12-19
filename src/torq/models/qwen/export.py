@@ -279,7 +279,11 @@ class QwenModelExporter(OnnxModelExporterBase):
                 EditSpec("MaterializeTiedLMHead"),
                 EditSpec("TrimLMHeadVocab", (ctx("kept_token_ids"), "logits", ctx("token_id_lut_path"))),
             ]
-            blocks["model.patch (LM head)"] = ([EditSpec("TakeLastToken")] if self._symbolic_prefill else []) + [EditSpec("SplitLMHead", (ctx("lm_head_path"),))]
+        if self._symbolic_prefill or self._split_lm_head:
+            head = [EditSpec("TakeLastToken")] if self._symbolic_prefill else []
+            if self._split_lm_head:
+                head.append(EditSpec("SplitLMHead", (ctx("lm_head_path"),)))
+            blocks["model.patch (LM head)"] = head
         attention = [EditSpec("RemoveIsNaN")]
         if self._static_models:
             attention.append(EditSpec("GroupQueryHeads", (*attention_args, self._prefill_chunk_len)))
@@ -501,6 +505,8 @@ class QwenModelExporter(OnnxModelExporterBase):
                 spec.trimmed_vocab_size,
                 len(kept_token_ids),
             )
+        elif self._symbolic_prefill:
+            editor.apply_specs(blocks["model.patch (LM head)"], self._harness)
 
         # The IsNaN guard between Softmax and the context MatMul hides the attention pattern.
         editor.apply_specs(blocks["model.patch (attention)"], self._harness)

@@ -107,6 +107,22 @@ def test_take_last_token_makes_prefill_share_single_token_lm_head(tmp_path):
     assert g.outputs[0].shape == [1, 1, 2]
 
 
+def test_take_last_token_preserves_tied_embedding():
+    hidden = gs.Variable("hidden", dtype=np.float32, shape=[1, "sequence_length", 2])
+    embedding = gs.Constant("embedding", np.arange(6, dtype=np.float32).reshape(3, 2))
+    weight = gs.Variable("weight", dtype=np.float32, shape=[2, 3])
+    transpose = gs.Node("Transpose", inputs=[embedding], outputs=[weight], attrs={"perm": [1, 0]})
+    logits = gs.Variable("logits", dtype=np.float32, shape=[1, "sequence_length", 3])
+    matmul = gs.Node("MatMul", inputs=[hidden, weight], outputs=[logits])
+    g = graph(nodes=[transpose, matmul], inputs=[hidden], outputs=[logits])
+
+    TakeLastToken(g, "unit").apply_edit(matmul)
+
+    assert matmul.inputs[0].shape == [1, 1, 2]
+    assert matmul.inputs[1] is weight
+    assert logits.shape == [1, 1, 3]
+
+
 def test_materialize_tied_lm_head_rejects_unknown_weight_producer():
     hidden = gs.Variable("hidden", dtype=np.float32, shape=[1, 1, 2])
     weight = gs.Variable("weight", dtype=np.float32, shape=[2, 4])

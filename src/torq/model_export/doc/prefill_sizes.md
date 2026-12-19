@@ -1,6 +1,6 @@
 # Batch-prefill size probe
 
-[`prefill_sizes.py`](../prefill_sizes.py) recommends a family of chunk sizes that lower the estimated projection-weight DMA traffic per prompt token. It extracts representative projections from the sequential, unbatched transformer graph, then probes how the compiler's tile-and-fuse algorithm divides those projections into tiles at different chunk sizes. The LM head is currently excluded as it isn't extensively used during prefill. The [batched prefill guide](../../models/README.md#batched-prefill) covers the exporter workflow. Run the probe standalone with `python -m torq.model_export.prefill_sizes transformer.onnx --tool /path/to/torq-compile -- --torq-convert-dtypes --torq-convert-io-dtype --torq-enable-split-constants-optimization --torq-prefetch-algorithm=stream-schedule`.
+[`prefill_sizes.py`](../prefill_sizes.py) recommends a family of chunk sizes that lower the estimated projection-weight DMA traffic per prompt token. It extracts representative projections from the decoder graph, then probes how the compiler's tile-and-fuse algorithm divides those projections into tiles at different chunk sizes. The exporter excludes the LM head because it projects only the final token of each chunk. The [batched prefill guide](../../models/README.md#batched-prefill) covers the exporter workflow. Run the probe standalone with `python -m torq.model_export.prefill_sizes transformer.onnx --tool /path/to/torq-compile -- --torq-convert-dtypes --torq-convert-io-dtype --torq-enable-split-constants-optimization --torq-prefetch-algorithm=stream-schedule`. For standalone probing with the same scope as the exporter, supply a decoder exported with a split LM head.
 
 ## DMA cost
 
@@ -67,7 +67,7 @@ The sections below explain these rules in detail.
 
 ## Representative projections
 
-Extract representative constant-backed MatMul/Gemm projections, including their weights. For example, Gemma3's representative logical `[K, N]` shapes are `[640, 256]`, `[640, 1024]`, `[1024, 640]`, `[640, 2048]` and `[2048, 640]`. Deduplicate repeated graph/type structures across layers, retaining the representatives' real weights, types, scales, zero points and auxiliary operations like dequantization. Equal logical shapes with different types or quantization structures remain separate. Exclude the LM head from the source or through the caller, since it is compiled separately and is not used for batch prefill.
+Extract representative constant-backed MatMul/Gemm projections, including their weights. For example, Gemma3's representative logical `[K, N]` shapes are `[640, 256]`, `[640, 1024]`, `[1024, 640]`, `[640, 2048]` and `[2048, 640]`. Deduplicate repeated graph/type structures across layers, retaining the representatives' real weights, types, scales, zero points and auxiliary operations like dequantization. Equal logical shapes with different types or quantization structures remain separate.
 
 Compile each isolated projection at batch size B with the selected compiler flags, preserving its activation dtype and constant producers. Use the actual exported weight format: an FP32 source cannot predict an INT4 export. INT4 matmuls may receive BF16 operands while the compiler fuses dequantization and streams packed INT4 weights; a synthetic INT4 constant alone would not represent that chain.
 

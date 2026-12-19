@@ -451,12 +451,23 @@ class TakeLastToken(OnnxGraphEdit):
 
     output_name: str = "logits"
 
+    def _is_tied_head(self, node: gs.Node) -> bool:
+        if node.op != "MatMul" or len(node.inputs) != 2 or not node.outputs or node.outputs[0].name != self.output_name:
+            return False
+        transpose = _producer(node.inputs[1], "Transpose")
+        return (isinstance(node.inputs[0], gs.Variable) and transpose is not None
+                and isinstance(transpose.inputs[0], gs.Constant))
+
     def match(self, node: gs.Node) -> bool:
-        return _match_lm_head(node, self.output_name) is not None
+        return self._is_tied_head(node) or _match_lm_head(node, self.output_name) is not None
 
     def transform(self, node: gs.Node):
-        lm_head = _require_lm_head(node, self.output_name)
-        hidden_states = lm_head.hidden_states
+        if self._is_tied_head(node):
+            # Slice the activation without copying the shared embedding table.
+            hidden_states, nodes = node.inputs[0], (node,)
+        else:
+            head = _require_lm_head(node, self.output_name)
+            hidden_states, nodes = head.hidden_states, head.nodes
         if hidden_states.shape is None or len(hidden_states.shape) < 2:
             raise ValueError(f"Expected ranked hidden states, got shape {hidden_states.shape}")
         seq_len = hidden_states.shape[-2]
@@ -475,7 +486,7 @@ class TakeLastToken(OnnxGraphEdit):
                 shape=sliced_shape,
             )],
         )[0]
-        for lm_head_node in lm_head.nodes:
+        for lm_head_node in nodes:
             for idx, inp in enumerate(lm_head_node.inputs):
                 if inp is hidden_states:
                     lm_head_node.inputs[idx] = sliced

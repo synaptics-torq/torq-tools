@@ -152,8 +152,11 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             "model.static (KV cache)": make_static_kv,
             "model.patch": patch,
         }
-        if self._split_lm_head:
-            blocks["model.patch (LM head)"] = [EditSpec("TakeLastToken"), EditSpec("SplitLMHead", (ctx("head_path"),))]
+        if self._symbolic_prefill or self._split_lm_head:
+            head = [EditSpec("TakeLastToken")]
+            if self._split_lm_head:
+                head.append(EditSpec("SplitLMHead", (ctx("head_path"),)))
+            blocks["model.patch (LM head)"] = head
         return blocks
 
     def _make_model_static(
@@ -225,9 +228,10 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             **self._editor_dump_kwargs(Path(model_path)),
         )
 
+        blocks = self.graph_edit_blocks()
         embeddings_npy = Path(model_path).parent / "token_embeddings.npy"
         editor.apply_specs(
-            self.graph_edit_blocks()["model.patch"],
+            blocks["model.patch"],
             self._harness,
             {"embeddings_path": embeddings_npy},
         )
@@ -248,10 +252,11 @@ class SmolLM2ModelExporter(OnnxModelExporterBase):
             self._prefill_chunk_len,
         )
 
-        if self._split_lm_head:
+        if self._symbolic_prefill or self._split_lm_head:
             head_path = Path(model_path).parent / "lm_head.onnx"
-            editor.apply_specs(self.graph_edit_blocks()["model.patch (LM head)"], self._harness, {"head_path": head_path})
-            self._export_paths["lm_head"] = head_path
+            editor.apply_specs(blocks["model.patch (LM head)"], self._harness, {"head_path": head_path})
+            if self._split_lm_head:
+                self._export_paths["lm_head"] = head_path
         new_model = editor.to_onnx(override_ir=model.ir_version)
         self._save_component_model(new_model, model_path)
 

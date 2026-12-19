@@ -473,8 +473,11 @@ class LiquidModelExporter(OnnxModelExporterBase):
         blocks["model.patch"] = patch
         if self._symbolic_prefill and self._replace_conv1d:
             blocks["model.patch (short conv)"] = [EditSpec("DecomposeDepthwiseConv1D", (1,))]
-        if self._symbolic_prefill and self._split_lm_head:
-            blocks["model.patch (LM head)"] = [EditSpec("TakeLastToken"), EditSpec("SplitLMHead", (ctx("head_path"),))]
+        if self._symbolic_prefill:
+            head = [EditSpec("TakeLastToken")]
+            if self._split_lm_head:
+                head.append(EditSpec("SplitLMHead", (ctx("head_path"),)))
+            blocks["model.patch (LM head)"] = head
         if self._extract_embeddings:
             blocks["model.patch (embeddings)"] = [EditSpec(
                 "ExtractConstantLUT",
@@ -1122,6 +1125,13 @@ class LiquidModelExporter(OnnxModelExporterBase):
             )
         except Exception as e:
             self._logger.warning("(lm-head) shape inference after LM-head folding: %s", e)
+
+        if self._symbolic_prefill and not self._split_lm_head:
+            head_editor = LiquidOnnxGraphEditor.from_onnx(
+                new_model, self._onnx_export_dtype, **self._editor_dump_kwargs(Path(model_path)),
+            )
+            head_editor.apply_specs(self.graph_edit_blocks()["model.patch (LM head)"], self._harness)
+            new_model = head_editor.to_onnx(override_ir=model.ir_version, strict_mode=False)
 
         self._save_component_model(new_model, model_path)
 

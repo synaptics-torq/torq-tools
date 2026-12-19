@@ -137,6 +137,7 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
     if component not in ("model", "decoder_model_merged"):
         return flags
     check_batch_prefill_compiler(compiler_path)
+    # Affected compiler builds need this to preserve the dynamic state outputs.
     binding_flag = "--iree-scheduling-optimize-bindings"
     binding_options = [flag for flag in flags if flag.split("=", 1)[0] == binding_flag]
     if any(option not in (f"{binding_flag}=false", f"{binding_flag}=0") for option in binding_options):
@@ -160,7 +161,7 @@ def decoder_compile_flags(exporter, flags, component, compiler_path=None, user_f
         logging.getLogger(__name__).info("Probing batch-prefill sizes for %s", model_path.name)
         report = recommend(model_path, context_length=exporter._context_length,
                            tool=_resolve_compiler(compiler_path), chip=chip, compiler_options=flags,
-                           work_dir=exporter._models_dir / "prefill-probes")
+                           work_dir=exporter._models_dir / "prefill-probes", exclude_lm_head=True)
         if report is None or not report.chosen:
             raise ValueError("size probing found no supported sizes; provide --batch-prefill-sizes explicitly")
         exporter._batch_prefill_sizes = canonical_sizes(report.chosen)

@@ -1,7 +1,6 @@
-# Copyright 2026 Synaptics Inc.
-#
-# Licensed under the Apache License v2.0 with LLVM Exceptions.
-# See https://www.apache.org/licenses/LICENSE-2.0 WITH LLVM-exception
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright © 2026 Synaptics Incorporated.
+
 """Recommend batch-prefill sizes from representative projection tiling probes.
 
 See ``doc/prefill_sizes.md`` for the probe flow, selection algorithm,
@@ -258,7 +257,7 @@ def _projections_onnx(model, data_dir, exclude_lm_head=False):
         elif not all(is_constant(i) for i in node.input[2:]):
             raise ProbeError(f'projection has a runtime bias: {node.name}')
         if exclude_lm_head and output == 'logits':
-            continue  # Native families compile the language model head separately.
+            continue  # The dynamic INT8 head produces logits after the output rescale.
         if node.op_type == 'Gemm' and any(a.name == 'transA' and a.i for a in node.attribute):
             raise ProbeError('transposed Gemm activations are unsupported; choose explicit sizes')
         sub = extractor.extract_model([activation], [output])
