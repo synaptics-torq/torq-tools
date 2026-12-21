@@ -63,7 +63,7 @@ Precedence is command line > file > defaults. Overrides retain the default edit'
 
 ## Compiler setup and flags
 
-Use the compiler version listed in the model's `compile_flags.json`. Each version entry has `common` flags and optional component-specific groups such as `transformer` and `lm_head`. The exporter selects the entry for the compiler in use. When there is no matching entry, the exporter warns and uses the compiler defaults. Symbolic exports with a timestamped development wheel use the latest model flags and log the selected version. User `--compile-flags` come last.
+Use the compiler version listed in the model's `compile_flags.json`. Each version entry has `common` flags and optional component-specific groups such as `transformer` and `lm_head`. The exporter prefers an exact version match. Alpha, beta and release candidate wheels can use the corresponding final release entry with a warning. For example, `3.0.0b3` can use `3.0.0` flags, but compatibility is not guaranteed. When there is no matching entry, the exporter warns and uses the compiler defaults. Symbolic exports with a timestamped development wheel use the latest model flags and log the selected version. User `--compile-flags` come last.
 
 The compiler Python package provides the compilation API and weight quantization tools. For binary compilation fallback, set `TORQ_COMPILER_PATH=/path/to/torq-compile` (or use `--compiler-path`); otherwise `torq-compile` is resolved on `PATH`.
 

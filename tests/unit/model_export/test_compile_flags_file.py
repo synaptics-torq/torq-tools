@@ -127,11 +127,7 @@ def test_source_tree_model_flag_files_are_complete():
 
 @pytest.mark.ci
 def test_installed_compiler_matches_shipped_flag_versions():
-    """CI-only guard: the installed torq-compiler must be a top-level key in
-    every shipped ``compile_flags.json``. Bumping the compiler without
-    re-validating a model's flag set fails CI here instead of silently
-    shipping stale flags. Skipped outside CI (``CI`` unset): a deliberate
-    local compiler/flag mismatch must not break regular use."""
+    """CI must resolve model flags for the installed compiler, including prereleases."""
     if not os.environ.get("CI"):
         pytest.skip("runs in CI only; local compiler/flag mismatches may be deliberate")
     try:
@@ -142,11 +138,8 @@ def test_installed_compiler_matches_shipped_flag_versions():
     for path in sorted(models_dir.rglob(COMPILE_FLAGS_FILE)):
         rel = path.relative_to(models_dir)
         data = json.loads(path.read_text())
-        validated = _validated_versions(data)
-        assert installed in validated, (
-            f"{rel}: installed torq-compiler {installed} not in validated "
-            f"versions {sorted(validated)!r}; re-validate the flags for "
-            f"{installed} and add an entry alongside the compiler requirement"
+        assert select_compile_flags_entry(data, installed), (
+            f"{rel}: no compile flags for installed torq-compiler {installed}"
         )
 
 
@@ -173,6 +166,18 @@ def test_pinned_compiler_has_entries_in_all_flag_files():
             f"versions {sorted(validated)!r}; add a flag set validated for "
             f"{pinned} so package installs can export this model"
         )
+
+
+@pytest.mark.parametrize("version", ["3.0.0a1", "3.0.0b3", "3.0.0rc1"])
+def test_prerelease_compile_flags(version, caplog):
+    final = {"common": ["--final"]}
+    preview = {"common": ["--preview"]}
+    assert select_compile_flags_entry({"3.0.0": final, version: preview}, version) == preview
+    assert not caplog.records
+    assert select_compile_flags_entry({"3.0.0": final}, version) == final
+    assert f"for 3.0.0 with prerelease compiler {version}" in caplog.text
+    assert select_compile_flags_entry({"3.0.1": final}, version) == {}
+    assert select_compile_flags_entry({version: preview}, "3.0.0") == {}
 
 
 def test_select_compile_flags_entry():

@@ -5,6 +5,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 from importlib.metadata import PackageNotFoundError, version
@@ -36,17 +37,18 @@ def read_compile_flags_file(path: str | Path) -> dict:
 
 
 def select_compile_flags_entry(data: dict, compiler_version: str | None) -> dict:
-    """The flag set validated for exactly ``compiler_version`` from a parsed
-    model ``compile_flags.json``.
-
-    Version matches are exact: a compiler version with no entry  gets ``{}`` 
-    and a warning, and the model compiles without its validated flag set. 
-    ``{}`` also when the file is empty.
-    """
+    """Prefer an exact match, then the corresponding final release for prereleases."""
     if not data:
         return {}
     if compiler_version in data:
         return data[compiler_version]
+    match = re.fullmatch(r"(\d+\.\d+\.\d+)(?:a|b|rc)\d+", compiler_version or "")
+    if match and match[1] in data:
+        logger.warning(
+            "Using compile flags for %s with prerelease compiler %s. Compatibility is not guaranteed.",
+            match[1], compiler_version,
+        )
+        return data[match[1]]
     logger.warning(
         "No validated compile flags for torq-compile version %s (validated: %s); "
         "compiling without the model's flag set",
@@ -62,8 +64,6 @@ def _resolve_compiler(compiler_path: str | Path | None = None) -> str:
 
 
 def get_iree_version(compiler: str | None = None) -> str | None:
-    import re
-
     compiler = compiler or _resolve_compiler()
     out = None
     try:
