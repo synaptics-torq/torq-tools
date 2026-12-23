@@ -84,6 +84,7 @@ def optimum_export_onnx(
     *,
     opset: int = 22,
     opt_level: str | None = "O1",
+    task: str | None = None,
 ):
     if all(
         (Path(onnx_dir) / name).exists()
@@ -97,6 +98,8 @@ def optimum_export_onnx(
         "--dtype", dtype,
         "--opset", str(opset),
     ]
+    if task:
+        cmd += ["--task", task]
     if opt_level:
         cmd += ["--optimize", str(opt_level)]
     try:

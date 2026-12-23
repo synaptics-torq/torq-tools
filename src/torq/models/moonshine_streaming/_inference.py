@@ -82,7 +82,9 @@ class MoonshineStreaming:
         self._n_kv_heads: int = int(k_self_0.shape[1])
         self._max_tokens: int = int(k_self_0.shape[2])
         self._head_dim: int = int(k_self_0.shape[3])
-        self._max_memory_len: int = int(dec_inputs["k_cross_0"].shape[2])
+        self._packed_cross_kv = "cross_kv" in dec_inputs
+        cross_kv_name = "cross_kv" if self._packed_cross_kv else "k_cross_0"
+        self._max_memory_len: int = int(dec_inputs[cross_kv_name].shape[2])
         self._dec_dtype: np.dtype = _np_dtype(k_self_0.type)
 
         self._start_token_id: int = 1
@@ -151,8 +153,13 @@ class MoonshineStreaming:
     ) -> np.ndarray:
         st = time.time()
 
-        audio_len = input_audio.shape[-1]
         F = self._feature_stride
+        audio_len = min(input_audio.shape[-1], self._max_memory_len * self._chunk_len // F)
+        input_audio = input_audio[:, :audio_len]
+        if audio_len:
+            # Flush the encoder's delayed frames after the last real audio chunk.
+            pad_samples = (-audio_len % self._chunk_len) + self._warmup_chunks * self._chunk_len
+            input_audio = np.pad(input_audio, ((0, 0), (0, pad_samples)))
 
         # Fused-encoder state (encoder I/O dtype)
         state = self._encoder_state()
@@ -170,12 +177,8 @@ class MoonshineStreaming:
 
         pos_offset = 0
         # Chunk loop
-        for chunk_idx, offset in enumerate(range(0, audio_len, self._chunk_len)):
+        for chunk_idx, offset in enumerate(range(0, input_audio.shape[-1], self._chunk_len)):
             audio_chunk = input_audio[:, offset:offset + self._chunk_len]
-            if audio_chunk.shape[-1] < self._chunk_len:
-                audio_chunk = np.pad(
-                    audio_chunk, ((0, 0), (0, self._chunk_len - audio_chunk.shape[-1]))
-                )
             in_warmup = chunk_idx < self._warmup_chunks
 
             # Position embeddings are looked up on the host (avoids a large Gather in ONNX).
@@ -222,6 +225,11 @@ class MoonshineStreaming:
         v_self = np.zeros_like(k_self)
         cross_attn_bias = np.zeros((1, self._n_kv_heads, 1, self._max_memory_len), dtype=self._dec_dtype)
         cross_attn_bias[:, :, :, valid_len:] = -1e9
+        if self._packed_cross_kv:
+            # Match the export's interleaved key/value order, with one slice per tensor.
+            packed_cross_kv = np.stack((k_cross_buf[:, 0], v_cross_buf[:, 0]), axis=1).reshape(
+                -1, self._n_kv_heads, self._max_memory_len, self._head_dim
+            )
 
         tokens = [self._start_token_id]
         for step in range(max_tokens):
@@ -238,8 +246,11 @@ class MoonshineStreaming:
             for i in range(self._n_layers):
                 dec_feed[f"k_self_{i}"] = k_self[i]
                 dec_feed[f"v_self_{i}"] = v_self[i]
-                dec_feed[f"k_cross_{i}"] = k_cross_buf[i]
-                dec_feed[f"v_cross_{i}"] = v_cross_buf[i]
+                if not self._packed_cross_kv:
+                    dec_feed[f"k_cross_{i}"] = k_cross_buf[i]
+                    dec_feed[f"v_cross_{i}"] = v_cross_buf[i]
+            if self._packed_cross_kv:
+                dec_feed["cross_kv"] = packed_cross_kv
 
             logits, *cache = self._decoder.infer(dec_feed)
             for i in range(self._n_layers):

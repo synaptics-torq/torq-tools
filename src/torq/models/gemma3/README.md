@@ -2,7 +2,7 @@
 
 See the [model export guide](../README.md) for setup, common flags, compiler configuration, output variants and cache behavior.
 
-Export pipeline for **Gemma-3 270M** (and 1B), converting the HuggingFace model to a static VMFB for the Torq board. By default the MatMul weights are **INT4** (block size 32, bf16 activations): GPTQ weights for the 270M instruct model, round-to-nearest for the other sources. The model is compiled with the stream-schedule prefetch (`--torq-prefetch-algorithm=stream-schedule`).
+Export pipeline for **Gemma-3 270M** (and 1B), converting the Hugging Face model to VMFB for the Torq board. With torq-compiler v3.0.0, the decoder is compiled for multiple prompt chunk sizes by default. The MatMul weights default to **INT4** (block size 32, bf16 activations): GPTQ weights for the 270M instruct model, round-to-nearest for the other sources. The model uses stream-schedule prefetch (`--torq-prefetch-algorithm=stream-schedule`).
 
 ## Source model
 
@@ -45,7 +45,7 @@ INT4 quantization uses round-to-nearest unless you supply `--gptq-checkpoint` fo
 ```
 HuggingFace (google/gemma-3-*)
   → Optimum ONNX export (fp32)
-  → make static (fixed KV cache, seq_len = --max-gen-tokens, default 256)
+  → prepare decoder (fixed KV cache, capacity = --context-length, default 2048)
   → post-static patches (fuse ops, combine KV I/O, optional vocab trim / lm-head split)
   → weight quantization (default int4, GPTQ for 270m instruct) with fp32 ONNX scales
   → compile to VMFB (IREE + Torq backend, stream-schedule prefetch)
@@ -59,7 +59,7 @@ From the torq-tools virtual environment:
 torq-export-model gemma3 --instruct-model --trim-vocab
 ```
 
-This is the model of the torq-examples `gemma3` demo (`Synaptics/gemma-3-270-GPTQ-int4-it-torq`). The command downloads the source and the GPTQ INT4 weights (the `gptq/` folder of that repository), builds the static model with a trimmed vocabulary and a separate LM head, quantizes the weights to INT4, and compiles `transformer.vmfb`, `transformer_prefill.vmfb` and `lm_head.vmfb.trim` (the trimmed-vocabulary LM head). Equivalent module form: `python -m torq.models.gemma3.export …`.
+This is the model of the torq-examples `gemma3` demo (`Synaptics/gemma-3-270-GPTQ-int4-it-torq`). The command downloads the source and the GPTQ INT4 weights (the `gptq/` folder of that repository), builds the decoder with a trimmed vocabulary and a separate LM head, quantizes the weights to INT4, and compiles `transformer.vmfb` and `lm_head.vmfb.trim` (the trimmed-vocabulary LM head). Pass `--no-batch-prefill` to compile a single-token decoder.
 
 The `.vmfb` files and the host files (`token_embeddings.npy` in bf16, `token_id_lut.npy` in int32, `tokenizer.json`, `config.json`) are in `models/google/gemma-3-270m-it/export/trim/split_lm_head/quantized/static/compiled/`. Copy this directory to the board and pass its `transformer.vmfb` with `-m` to the torq-examples `gemma3` demo.
 
@@ -73,7 +73,7 @@ torq-export-model gemma3 --instruct-model --trim-vocab --weight-quantization non
 torq-export-model gemma3 --instruct-model --trim-vocab --weight-quantization int8
 ```
 
-The selected variant emits separate `transformer.vmfb` and `transformer_prefill.vmfb` files for decoding and prefill. See [output variants](../README.md#output-variants-and-runtime-assets) before reusing compiled files from another run.
+The selected variant emits one `transformer.vmfb` function for decoding and the supported prefill sizes, recorded in the VMFB entry point's reflection. See [output variants](../README.md#output-variants-and-runtime-assets) before reusing compiled files from another run.
 
 ## Model-specific export flags
 
@@ -103,11 +103,10 @@ With `--split-lm-head` the model file is **not** `model.onnx` — each directory
 ```
 models/<repo>/export/<full|trim>/split_lm_head/<dtype>/static/
     transformer.onnx                    ← the decoder, outputs last_hidden_states
-    transformer_prefill.onnx            ← with --batch-prefill; processes N tokens and outputs the last hidden state
     lm_head.onnx                        ← standalone LM head
 ```
 
-See [batched prefill](../README.md#batched-prefill) for companion discovery and prompt processing.
+See [batched prefill](../README.md#batched-prefill) for supported sizes and prompt processing through one decoder function.
 
 ## Weight quantization (int4 / int8)
 
@@ -121,8 +120,8 @@ torq-export-model gemma3 --instruct-model --trim-vocab
 
 - The LM head is split (default). The vocabulary is trimmed and the exporter also quantizes the trimmed LM head rows with the GPTQ weights.
 - For each model, the log shows a "Quantization summary" line: KL divergence, cosine similarity and max absolute error of the logits against the fp32 model.
-- Output: `models/<repo>/export/trim/split_lm_head/quantized/static/` (`transformer.onnx`, `transformer_prefill.onnx`, `lm_head.onnx`) and `compiled/` (the `.vmfb` files and the host files: `.npy` in the runtime dtype, `tokenizer.json`, `config.json`).
-- The prefill component's quantization summary is not a prefill accuracy measurement. Validate complete prompts with the decode and prefill models together.
+- Output: `models/<repo>/export/trim/split_lm_head/quantized/static/` (`transformer.onnx`, `lm_head.onnx`) and `compiled/` (the `.vmfb` files and the host files: `.npy` in the runtime dtype, `tokenizer.json`, `config.json`).
+- The quantization summary is not a prefill accuracy measurement. Validate complete prompts on the compiled decoder.
 
 To use your own GPTQ checkpoint (compressed-tensors `pack-quantized` safetensors, group size 32), pass `--gptq-checkpoint DIR`. Other sources (another `--hf-repo`, the base model, `-s 1b`) and `--no-gptq` use round-to-nearest INT4 weights. `--dynamic-quantize` turns the weight quantization off.
 
@@ -130,10 +129,10 @@ For separate quantization, sensitivity analysis, mixed precision, compilation an
 
 ## Inference
 
-Run the exported model (ONNX or VMFB) with a prompt:
+Run the exported ONNX model with a prompt:
 
 ```sh
-torq-infer-model gemma3 -m /path/to/model.vmfb --instruct-model "Capital of France?"
+torq-infer-model gemma3 -m /path/to/transformer.onnx --context-length 2048 --instruct-model "Capital of France?"
 # module form: python -m torq.models.gemma3.infer …
 ```
 

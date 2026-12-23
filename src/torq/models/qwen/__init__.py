@@ -5,7 +5,7 @@ from ...graph_edit.harness import add_graph_edit_harness_args
 from ...utils.compile import add_torq_args
 from ...utils.demo import add_common_args
 from ...utils.logging import add_logging_args
-from ...utils.onnx import add_llm_args, add_onnx_args
+from ...utils.onnx import add_llm_args, add_llm_infer_token_args, add_onnx_args
 
 
 # -s/--model-size choices. Each one sets the source repository and the GPTQ
@@ -22,7 +22,6 @@ QWEN_MODELS: Final[dict[str, dict[str, str]]] = {
 }
 DEFAULT_MODEL: Final[str] = "qwen3-0.6b"
 DEFAULT_HF_REPO: Final[str] = QWEN_MODELS[DEFAULT_MODEL]["hf_repo"]
-DEFAULT_GEN_TOKENS: Final[int] = 256
 
 
 def add_qwen_export_args(parser: argparse.ArgumentParser) -> None:
@@ -31,8 +30,9 @@ def add_qwen_export_args(parser: argparse.ArgumentParser) -> None:
         model_name="Qwen",
         model_sizes=list(QWEN_MODELS),
         default_model_size=DEFAULT_MODEL,
-        max_gen_tokens=DEFAULT_GEN_TOKENS,
+        context_length=None,
         split_lm_head=True,
+        batch_prefill=True,
     )
     parser.add_argument(
         "--hf-repo",
@@ -109,15 +109,11 @@ def add_qwen_infer_args(parser: argparse.ArgumentParser) -> None:
         "-m",
         "--model",
         type=str,
-        required=False,
-        metavar=".onnx | .vmfb",
+        required=True,
+        metavar="ONNX",
         help="Path to the Qwen model",
     )
-    parser.add_argument(
-        "--max-gen-tokens",
-        type=int,
-        help="Maximum number of tokens to generate",
-    )
+    add_llm_infer_token_args(parser)
     parser.add_argument(
         "--max-inp-len",
         type=int,
@@ -129,11 +125,5 @@ def add_qwen_infer_args(parser: argparse.ArgumentParser) -> None:
         default=False,
         help="Run a dynamic model",
     )
-    parser.add_argument(
-        "--split-vmfb-dir",
-        type=str,
-        help="Self-contained directory containing split Qwen VMFBs and runtime assets",
-    )
-
     add_common_args(parser)
     add_logging_args(parser)

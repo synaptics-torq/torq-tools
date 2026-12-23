@@ -20,12 +20,12 @@ except ImportError:
 from ...inference.runners import (
     InferenceRunner,
     ORTInferenceRunner,
-    VMFBInferenceRunner,
 )
 from ...inference.transformers import (
     DecoderOnlyConfig,
     DynamicDecoderOnlyRunner,
     StaticDecoderOnlyRunner,
+    batch_prefill_sizes,
     find_single_data_file,
 )
 
@@ -97,7 +97,7 @@ class LiquidBase:
         """Whether the loaded model declares a graph input called `name`.
 
         Falls back to `default` for runners that cannot report their
-        signature (e.g. VMFB, which is fed positionally).
+        signature.
         """
         if self._input_names is None:
             return default
@@ -158,7 +158,7 @@ class LiquidDynamic(LiquidBase, DynamicDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         instruct_model: bool = False,
         repo_id: str | None = None,
         config_path: str | os.PathLike | None = None,
@@ -175,7 +175,7 @@ class LiquidDynamic(LiquidBase, DynamicDecoderOnlyRunner):
             model,
             config,
             max_prompt_tokens,
-            max_gen_tokens,
+            max_new_tokens,
             _load_tokenizer(tokenizer_path),
             DEFAULT_SYS_PROMPT if instruct_model else None,
             include_position_ids=False,
@@ -186,7 +186,7 @@ class LiquidDynamic(LiquidBase, DynamicDecoderOnlyRunner):
         cls,
         model_path: str | os.PathLike,
         max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         n_threads: int | None = None,
         instruct_model: bool = False,
         repo_id: str | None = None,
@@ -196,29 +196,7 @@ class LiquidDynamic(LiquidBase, DynamicDecoderOnlyRunner):
         return cls(
             ORTInferenceRunner(model_path, n_threads=n_threads),
             max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            config_path=config_path,
-            tokenizer_path=tokenizer_path,
-        )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        config_path: str | os.PathLike | None = None,
-        tokenizer_path: str | os.PathLike | None = None,
-    ) -> "LiquidDynamic":
-        return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
+            max_new_tokens=max_new_tokens,
             instruct_model=instruct_model,
             repo_id=repo_id,
             config_path=config_path,
@@ -271,7 +249,7 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int,
-        max_gen_tokens: int,
+        context_length: int,
         instruct_model: bool = False,
         repo_id: str | None = None,
         combined_kv_io: bool = True,
@@ -296,16 +274,16 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         # from a sibling `token_embeddings.npy` if present.
         token_embeddings = self._find_token_embeddings(model.model_path)
         # The model's KV-cache + attention_mask shape is FIXED at the
-        # `max_gen_tokens` chosen at export time.  Generation can stop
-        # earlier (smaller `_max_gen_tokens`) but the tensor shapes must
+        # `context_length` chosen at export time.  Generation can stop
+        # earlier (smaller `token_limit`) but the tensor shapes must
         # always be sized at the compiled length.
-        self._kv_cache_len = max_gen_tokens
+        self._kv_cache_len = context_length
         StaticDecoderOnlyRunner.__init__(
             self,
             model,
             config,
             max_prompt_tokens,
-            max_gen_tokens,
+            context_length,
             _load_tokenizer(tokenizer_path),
             DEFAULT_SYS_PROMPT if instruct_model else None,
             combined_kv_io=combined_kv_io,
@@ -339,8 +317,11 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
     def _find_prefill_model(
         model_path: str | os.PathLike,
         prefill_pattern: str,
+        model: InferenceRunner | None = None,
     ) -> Path | None:
-        """Locate the batched prefill model exported alongside the transformer."""
+        """Locate the batched prefill model exported alongside a static transformer."""
+        if batch_prefill_sizes(model):
+            return None  # a symbolic decoder prefills itself; ignore leftover companions
         return find_single_data_file(model_path, prefill_pattern, "prefill model")
 
     @staticmethod
@@ -365,7 +346,7 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
     def from_onnx(
         cls,
         model_path: str | os.PathLike,
-        max_gen_tokens: int,
+        context_length: int,
         max_inp_len: int | None = None,
         n_threads: int | None = None,
         instruct_model: bool = False,
@@ -377,8 +358,9 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         prefill_size: int | None = None,
         lm_head_path: str | os.PathLike | None = None,
     ) -> "LiquidStatic":
+        model = ORTInferenceRunner(model_path, n_threads=n_threads)
         prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, f"{Path(model_path).stem}_prefill.onnx"
+            model_path, f"{Path(model_path).stem}_prefill.onnx", model
         )
         prefill_model = (
             ORTInferenceRunner(prefill_model_path, n_threads=n_threads)
@@ -388,9 +370,9 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
             prefill_size = cls._infer_prefill_size(prefill_model)
         lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.onnx")
         return cls(
-            ORTInferenceRunner(model_path, n_threads=n_threads),
+            model,
             max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
+            context_length=context_length,
             instruct_model=instruct_model,
             repo_id=repo_id,
             combined_kv_io=combined_kv_io,
@@ -400,46 +382,6 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
             prefill_size=prefill_size,
             lm_head=(
                 ORTInferenceRunner(lm_head_path, n_threads=n_threads)
-                if lm_head_path else None
-            ),
-        )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_gen_tokens: int,
-        max_inp_len: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        combined_kv_io: bool = True,
-        config_path: str | os.PathLike | None = None,
-        tokenizer_path: str | os.PathLike | None = None,
-        prefill_model_path: str | os.PathLike | None = None,
-        prefill_size: int | None = None,
-        lm_head_path: str | os.PathLike | None = None,
-    ) -> "LiquidStatic":
-        prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, f"{Path(model_path).stem}_prefill.vmfb"
-        )
-        lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.vmfb*")
-        return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            combined_kv_io=combined_kv_io,
-            config_path=config_path,
-            tokenizer_path=tokenizer_path,
-            prefill_model=(
-                VMFBInferenceRunner(prefill_model_path, n_threads=n_threads)
-                if prefill_model_path else None
-            ),
-            prefill_size=prefill_size,
-            lm_head=(
-                VMFBInferenceRunner(lm_head_path, n_threads=n_threads)
                 if lm_head_path else None
             ),
         )
@@ -457,10 +399,10 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
                     cache[name] = self._kv_cache_zeros(name)
                 else:
                     cache[_kv_input_name(i, "key")] = np.zeros(
-                        (1, self._n_kv_heads, self._max_gen_tokens, self._head_dim), dtype=np.float32
+                        (1, self._n_kv_heads, self._context_length, self._head_dim), dtype=np.float32
                     )
                     cache[_kv_input_name(i, "value")] = np.zeros(
-                        (1, self._n_kv_heads, self._max_gen_tokens, self._head_dim), dtype=np.float32
+                        (1, self._n_kv_heads, self._context_length, self._head_dim), dtype=np.float32
                     )
         return cache
 
@@ -469,7 +411,8 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
         model: InferenceRunner,
         tokens: list[int],
         curr_seq_len: int,
-    ) -> tuple[int, list[np.ndarray]]:
+        sample: bool = True,
+    ) -> tuple[int | None, list[np.ndarray]]:
         token_ids = np.asarray(tokens, dtype=np.int64)
         if isinstance(self._token_embeddings, np.ndarray):
             inputs = {
@@ -489,11 +432,13 @@ class LiquidStatic(LiquidBase, StaticDecoderOnlyRunner):
                 [1, self._kv_cache_len], dtype=np.int64
             )
         logits, *cache = model.infer(inputs)
+        if not sample:
+            return None, cache
         if self._lm_head is not None:
             # With a split LM head the decode model's and prefill model's
             # first output is the hidden state, not logits; run it through
             # the standalone head.
-            logits = self._lm_head.infer({"last_hidden_states": logits})[0]
+            logits = self._lm_head.infer({"last_hidden_states": logits[:, -1:]})[0]
         next_token = self.sample_next_token(logits[0, -1])
         return next_token, cache
 

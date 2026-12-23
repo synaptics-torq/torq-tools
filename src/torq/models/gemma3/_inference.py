@@ -20,12 +20,12 @@ except ImportError:
 from ...inference.runners import (
     InferenceRunner,
     ORTInferenceRunner,
-    VMFBInferenceRunner,
 )
 from ...inference.transformers import (
     DecoderOnlyConfig,
     DynamicDecoderOnlyRunner,
     StaticDecoderOnlyRunner,
+    batch_prefill_sizes,
     find_single_data_file,
 )
 
@@ -40,10 +40,10 @@ def sliding_attention(
     layer_types: list[str] | None,
     pattern: int | None,
     num_layers: int,
-    max_gen_tokens: int,
+    context_length: int,
 ) -> tuple[int | None, frozenset[int]]:
     """The sliding window and layers of a static export; none if the context fits in the window."""
-    if window is None or max_gen_tokens <= window:
+    if window is None or context_length <= window:
         return None, frozenset()
     if layer_types is not None:
         return window, frozenset(i for i, kind in enumerate(layer_types) if kind == "sliding_attention")
@@ -154,7 +154,7 @@ class Gemma3Base:
             if tokens and tokens[0] == self._bos_token_id:
                 tokens = tokens[1:]
             if self.max_inp_len is not None and len(tokens) > self.max_inp_len:
-                raise ValueError("FunctionGemma tool prompt exceeds the input limit; increase --max-gen-tokens")
+                raise ValueError("FunctionGemma tool prompt exceeds the input limit")
             return tokens
         inp_tokens = self._tokenize_input(input, "user")
         if self._instruct_model:
@@ -183,7 +183,7 @@ class Gemma3Dynamic(Gemma3Base, DynamicDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         instruct_model: bool = False,
         repo_id: str | None = None,
         tools: list[dict] | None = None,
@@ -197,7 +197,7 @@ class Gemma3Dynamic(Gemma3Base, DynamicDecoderOnlyRunner):
             model,
             ModelConfig.from_json_config(config_path, instruct_model),
             max_prompt_tokens,
-            max_gen_tokens,
+            max_new_tokens,
             _load_tokenizer(tokenizer_path),
             DEFAULT_SYS_PROMPT if instruct_model else None,
             include_position_ids=False,
@@ -208,7 +208,7 @@ class Gemma3Dynamic(Gemma3Base, DynamicDecoderOnlyRunner):
         cls,
         model_path: str | os.PathLike,
         max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         n_threads: int | None = None,
         instruct_model: bool = False,
         repo_id: str | None = None,
@@ -217,27 +217,7 @@ class Gemma3Dynamic(Gemma3Base, DynamicDecoderOnlyRunner):
         return cls(
             ORTInferenceRunner(model_path, n_threads=n_threads),
             max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            tools=tools,
-        )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_inp_len: int | None = None,
-        max_gen_tokens: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        tools: list[dict] | None = None,
-    ) -> "Gemma3Dynamic":
-        return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
+            max_new_tokens=max_new_tokens,
             instruct_model=instruct_model,
             repo_id=repo_id,
             tools=tools,
@@ -249,7 +229,7 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
         self,
         model: InferenceRunner,
         max_prompt_tokens: int,
-        max_gen_tokens: int,
+        context_length: int,
         instruct_model: bool = False,
         repo_id: str | None = None,
         combined_kv_io: bool = True,
@@ -268,7 +248,7 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
             config = json.load(f)
         _, ring_layers = sliding_attention(
             config.get("sliding_window"), config.get("layer_types"), config.get("sliding_window_pattern"),
-            config["num_hidden_layers"], max_gen_tokens,
+            config["num_hidden_layers"], context_length,
         )
         self._ring_caches = frozenset(f"past_key_values.{i}.key_value" for i in ring_layers)
         StaticDecoderOnlyRunner.__init__(
@@ -276,7 +256,7 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
             model,
             ModelConfig.from_json_config(config_path, instruct_model),
             max_prompt_tokens,
-            max_gen_tokens,
+            context_length,
             _load_tokenizer(tokenizer_path),
             DEFAULT_SYS_PROMPT if instruct_model else None,
             combined_kv_io=combined_kv_io,
@@ -306,7 +286,7 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
     def from_onnx(
         cls,
         model_path: str | os.PathLike,
-        max_gen_tokens: int,
+        context_length: int,
         max_inp_len: int | None = None,
         n_threads: int | None = None,
         instruct_model: bool = False,
@@ -317,9 +297,10 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
         prefill_size: int | None = None,
         tools: list[dict] | None = None,
     ) -> "Gemma3Static":
+        model = ORTInferenceRunner(model_path, n_threads=n_threads)
         lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.onnx")
         prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, "transformer_prefill.onnx"
+            model_path, "transformer_prefill.onnx", model
         )
         prefill_model = (
             ORTInferenceRunner(prefill_model_path, n_threads=n_threads)
@@ -328,9 +309,9 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
         if prefill_model is not None and prefill_size is None:
             prefill_size = cls._infer_prefill_size(prefill_model)
         return cls(
-            ORTInferenceRunner(model_path, n_threads=n_threads),
+            model,
             max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
+            context_length=context_length,
             instruct_model=instruct_model,
             repo_id=repo_id,
             tools=tools,
@@ -340,44 +321,6 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
                 if lm_head_path else None
             ),
             prefill_model=prefill_model,
-            prefill_size=prefill_size,
-        )
-
-    @classmethod
-    def from_vmfb(
-        cls,
-        model_path: str | os.PathLike,
-        max_gen_tokens: int,
-        max_inp_len: int | None = None,
-        n_threads: int | None = None,
-        instruct_model: bool = False,
-        repo_id: str | None = None,
-        combined_kv_io: bool = True,
-        lm_head_path: str | os.PathLike | None = None,
-        prefill_model_path: str | os.PathLike | None = None,
-        prefill_size: int | None = None,
-        tools: list[dict] | None = None,
-    ) -> "Gemma3Static":
-        lm_head_path = lm_head_path or cls._find_lm_head(model_path, "lm_head.vmfb*")
-        prefill_model_path = prefill_model_path or cls._find_prefill_model(
-            model_path, "transformer_prefill.vmfb"
-        )
-        return cls(
-            VMFBInferenceRunner(model_path, n_threads=n_threads),
-            max_prompt_tokens=max_inp_len,
-            max_gen_tokens=max_gen_tokens,
-            instruct_model=instruct_model,
-            repo_id=repo_id,
-            tools=tools,
-            combined_kv_io=combined_kv_io,
-            lm_head=(
-                VMFBInferenceRunner(lm_head_path, n_threads=n_threads)
-                if lm_head_path else None
-            ),
-            prefill_model=(
-                VMFBInferenceRunner(prefill_model_path, n_threads=n_threads)
-                if prefill_model_path else None
-            ),
             prefill_size=prefill_size,
         )
 
@@ -411,8 +354,11 @@ class Gemma3Static(Gemma3Base, StaticDecoderOnlyRunner):
     def _find_prefill_model(
         model_path: str | os.PathLike,
         prefill_pattern: str,
+        model: InferenceRunner | None = None,
     ) -> Path | None:
-        """Locate the batched prefill model exported alongside the transformer."""
+        """Locate the batched prefill model exported alongside a static transformer."""
+        if batch_prefill_sizes(model):
+            return None  # a symbolic decoder prefills itself; ignore leftover companions
         return Gemma3Static._find_data_file(model_path, prefill_pattern, "prefill model")
 
     @staticmethod

@@ -20,27 +20,21 @@ from huggingface_hub import snapshot_download
 from tokenizers import Tokenizer
 from transformers import AutoConfig
 
-from ._trim_vocab import build_qwen_trimmed_vocab_spec
+from ...model_export.vocab_trimming import build_trimmed_vocab_spec
 from . import DEFAULT_HF_REPO, QWEN_MODELS, add_qwen_export_args
 from ._inference import QwenDynamic, QwenStatic
 from ...graph_edit.edits import DecoderGraphEditor, PrecomputeRotaryTables, ReplaceLegacyRotaryCache
 from ...graph_edit.harness import EditSpec, GraphEditHarness, ctx, render_graph_edit_plan
 from ...utils.compile import (
     export_torq as compile_torq_model,
-    get_iree_version,
-    read_compile_flags_file,
-    select_compile_flags_entry,
 )
 from torq.lab.quantization.onnx.weights import QuantizationConfig
 from ...model_export.hf import (
     hf_download_source_model,
     optimum_export_onnx,
 )
-from ...model_export.onnx import (
-    DQLWeightQuantizer,
-    ORTOptimizerConfig,
-    OnnxModelExporterBase,
-)
+from ...model_export.decoder import DecoderModelExporterBase
+from ...model_export.onnx import DQLWeightQuantizer
 from ...model_export.validation import validate_long_context
 from ...utils.logging import configure_logging
 
@@ -48,7 +42,7 @@ from ...utils.logging import configure_logging
 # Trimmed LM-head vocab is padded to a multiple of this (see _patch_static_model).
 VOCAB_PAD_MULTIPLE = 64
 
-class QwenModelExporter(OnnxModelExporterBase):
+class QwenModelExporter(DecoderModelExporterBase):
     """Export Qwen models to static ONNX and Torq artifacts."""
 
     def __init__(
@@ -57,7 +51,9 @@ class QwenModelExporter(OnnxModelExporterBase):
         *,
         hf_repo: str = DEFAULT_HF_REPO,
         hf_repo_subdir: str | os.PathLike | None = None,
-        max_gen_tokens: int = 256,
+        context_length: int | None = None,
+        batch_prefill: bool = False,
+        batch_prefill_sizes: tuple[int, ...] | None = None,
         models_dir: str | os.PathLike = "models",
         onnx_source_dir: str | os.PathLike | None = None,
         show_model_info: bool = False,
@@ -68,7 +64,6 @@ class QwenModelExporter(OnnxModelExporterBase):
     ):
         self._hf_repo = hf_repo
         self._hf_repo_subdir = hf_repo_subdir
-        self._max_gen_tokens = max_gen_tokens
         self._onnx_source_dir = onnx_source_dir
         # Splitting the transformer always splits off the LM head as well.
         self._split_lm_head = split_lm_head or split_model
@@ -117,18 +112,21 @@ class QwenModelExporter(OnnxModelExporterBase):
             except OSError:
                 self._config = AutoConfig.from_pretrained(self._hf_repo)
 
+        if context_length is None:
+            context_length = 256 if self._config.model_type == "qwen3" else 2048
+
+        # Omit ORT optimization because it serializes multi-GB external weights.
         super().__init__(
             "fp32",
             static_models,
             self._config,
             Path(models_dir) / self._hf_repo,
             show_model_info=show_model_info,
-            opt_configs={
-                "model": ORTOptimizerConfig(
-                    num_heads=self._config.num_attention_heads,
-                    hidden_size=self._config.hidden_size,
-                )
-            },
+            decoder_component=None if split_model else "model",
+            context_length=context_length,
+            prefill_profile_repo=self._hf_repo if self._split_lm_head else None,
+            batch_prefill=batch_prefill,
+            batch_prefill_sizes=batch_prefill_sizes,
         )
 
     def _setup_dirs(self) -> list[Path]:
@@ -192,13 +190,8 @@ class QwenModelExporter(OnnxModelExporterBase):
             / ("static" if self._static_models else "dynamic")
         )
 
-        torq_dir = (
-            self._models_dir
-            / "export"
-            / "torq"
-            / ("quantized" if self._weight_quantization else self._model_dtype)
-            / ("static" if self._static_models else "dynamic")
-        )
+        variant_dir = quantize_dir if self._weight_quantization else export_dir
+        torq_dir = variant_dir / "compiled"
 
         return onnx_dir, export_dir, quantize_dir, torq_dir
 
@@ -226,22 +219,6 @@ class QwenModelExporter(OnnxModelExporterBase):
 
         return {"model": model}
     
-    def optimize_model(self,
-        model_path: str | os.PathLike,
-        opt_config,
-    ) -> None:
-        """
-        Skip ONNX Runtime optimization for the initial Qwen exporter.
-
-        ONNX Runtime currently reloads and saves the complete multi-gigabyte
-        Qwen model as one protobuf message, which exceeds the serialization
-        limit. The static graph will be tested without this optional stage.
-        """
-        del model_path, opt_config
-        self._logger.info(
-            "(model) Skipping ONNX Runtime optimization for large external-data model"
-        )
-
     def graph_edit_blocks(self) -> dict[str, list[EditSpec]]:
         head_dim = getattr(self._config, "head_dim", None) or (
             self._config.hidden_size // self._config.num_attention_heads
@@ -255,13 +232,13 @@ class QwenModelExporter(OnnxModelExporterBase):
         if self._static_models:
             blocks["model.static"] = [
                 EditSpec("RemoveRedundantCasts"),
-                EditSpec("ReplaceLegacyRotaryCache", (self._max_gen_tokens,)),
+                EditSpec("ReplaceLegacyRotaryCache", (self._context_length,)),
             ]
             blocks["model.static (KV cache)"] = [
-                EditSpec("ReplaceDynamicKVCache", (ctx("cur_len"), self._max_gen_tokens)),
-                EditSpec("MaskFutureAttentionScores", (ctx("cur_len"), self._max_gen_tokens, self._onnx_export_dtype)),
+                EditSpec("ReplaceDynamicKVCache", (ctx("cur_len"), self._context_length, self._prefill_chunk_len)),
+                EditSpec("MaskFutureAttentionScores", (ctx("cur_len"), self._context_length, self._onnx_export_dtype, self._prefill_chunk_len)),
                 EditSpec("AddCurrLenInput", (ctx("cur_len"),)),
-                EditSpec("ConvertToStaticIndex"),
+                EditSpec("ConvertToStaticIndex", (self._prefill_chunk_len,)),
             ]
         if self._split_lm_head:
             blocks["model.patch (embeddings)"] = [EditSpec(
@@ -269,7 +246,8 @@ class QwenModelExporter(OnnxModelExporterBase):
                 ((self._config.vocab_size, self._config.hidden_size), ctx("embeddings_path"), "token_embedding"),
             )]
         blocks["model.patch"] = [
-            EditSpec("PrecomputeRotaryTables", (self._max_gen_tokens,)),
+            *([EditSpec("ResolveAttentionReshape")] if self._symbolic_prefill else []),
+            EditSpec("PrecomputeRotaryTables", (self._context_length,)),
             EditSpec("EliminateTranspose"),
             EditSpec("CollapseReshapeChain"),
             EditSpec("FoldScalarMatMul"),
@@ -279,11 +257,17 @@ class QwenModelExporter(OnnxModelExporterBase):
                 EditSpec("MaterializeTiedLMHead"),
                 EditSpec("TrimLMHeadVocab", (ctx("kept_token_ids"), "logits", ctx("token_id_lut_path"))),
             ]
-            blocks["model.patch (LM head)"] = [EditSpec("SplitLMHead", (ctx("lm_head_path"),))]
+        if self._symbolic_prefill or self._split_lm_head:
+            head = [EditSpec("TakeLastToken")] if self._symbolic_prefill else []
+            if self._split_lm_head:
+                head.append(EditSpec("SplitLMHead", (ctx("lm_head_path"),)))
+            blocks["model.patch (LM head)"] = head
         attention = [EditSpec("RemoveIsNaN")]
         if self._static_models:
-            attention.append(EditSpec("GroupQueryHeads", attention_args))
-            attention.append(EditSpec("ReadOnlyKVCache", attention_args))
+            attention.append(EditSpec("GroupQueryHeads", (*attention_args, self._prefill_chunk_len)))
+            attention.append(EditSpec("ReadOnlyKVCache", (*attention_args, self._prefill_chunk_len)))
+            if self._symbolic_prefill:
+                attention.append(EditSpec("ResolveAttentionReshape"))
         blocks["model.patch (attention)"] = attention
         if self._split_lm_head:
             blocks["model.patch (rotary slices)"] = [EditSpec("SplitRotarySlices")]
@@ -303,7 +287,7 @@ class QwenModelExporter(OnnxModelExporterBase):
             **self._editor_dump_kwargs(self._export_path_for_component("model")),
         )
 
-        editor.fix_io(self._max_gen_tokens)
+        editor.fix_io(self._context_length, chunk_len=self._prefill_chunk_len)
         blocks = self.graph_edit_blocks()
         editor.apply_specs(blocks["model.static"], self._harness)
         graph = editor.graph
@@ -394,7 +378,7 @@ class QwenModelExporter(OnnxModelExporterBase):
 
             token_embedding = editor.graph.tensors()["token_embedding"]
             token_embedding.dtype = np.float32
-            token_embedding.shape = [1, 1, hidden_size]
+            token_embedding.shape = [1, "sequence_length" if self._symbolic_prefill else 1, hidden_size]
 
             editor.reorder_graph_input(
                 "token_embedding",
@@ -411,7 +395,7 @@ class QwenModelExporter(OnnxModelExporterBase):
                 [
                     1,
                     self._config.num_key_value_heads,
-                    self._max_gen_tokens,
+                    self._context_length,
                     head_dim,
                 ]
             )
@@ -438,7 +422,7 @@ class QwenModelExporter(OnnxModelExporterBase):
                 config_path.read_text()
             )
 
-            spec = build_qwen_trimmed_vocab_spec(
+            spec = build_trimmed_vocab_spec(
                 tokenizer,
                 tokenizer_json,
                 config_json,
@@ -483,7 +467,7 @@ class QwenModelExporter(OnnxModelExporterBase):
             )
 
             lm_head_matmul.inputs[0].dtype = np.float32
-            lm_head_matmul.inputs[0].shape = [1, 1, hidden_size]
+            lm_head_matmul.inputs[0].shape = [1, "sequence_length" if self._symbolic_prefill else 1, hidden_size]
 
             editor.apply_specs(
                 blocks["model.patch (LM head)"], self._harness,
@@ -499,6 +483,8 @@ class QwenModelExporter(OnnxModelExporterBase):
                 spec.trimmed_vocab_size,
                 len(kept_token_ids),
             )
+        elif self._symbolic_prefill:
+            editor.apply_specs(blocks["model.patch (LM head)"], self._harness)
 
         # The IsNaN guard between Softmax and the context MatMul hides the attention pattern.
         editor.apply_specs(blocks["model.patch (attention)"], self._harness)
@@ -807,7 +793,8 @@ class QwenModelExporter(OnnxModelExporterBase):
 
         self._patch_static_model(model_path)
 
-        self._finalize_static_shapes(model_path)
+        if not self._symbolic_prefill:
+            self._finalize_static_shapes(model_path)
 
     def validate_onnx(self, n_iters: int = 3) -> None:
         prompts = [
@@ -821,7 +808,7 @@ class QwenModelExporter(OnnxModelExporterBase):
         if self._static_models:
             runner = QwenStatic.from_onnx(
                 self._export_paths["model"],
-                max_gen_tokens=self._max_gen_tokens,
+                context_length=self._context_length,
                 n_threads=n_threads,
                 repo_id=self._hf_repo,
                 combined_kv_io=True,
@@ -829,14 +816,14 @@ class QwenModelExporter(OnnxModelExporterBase):
         else:
             runner = QwenDynamic.from_onnx(
                 self._export_paths["model"],
-                max_gen_tokens=self._max_gen_tokens,
+                max_new_tokens=self._context_length,
                 n_threads=n_threads,
                 repo_id=self._hf_repo,
             )
 
         reference_runner = QwenDynamic.from_onnx(
             self._onnx_dir / "model.onnx",
-            max_gen_tokens=self._max_gen_tokens,
+            max_new_tokens=self._context_length,
             n_threads=n_threads,
             repo_id=self._hf_repo,
         )
@@ -875,7 +862,7 @@ class QwenModelExporter(OnnxModelExporterBase):
                 result,
             )
         if self._static_models:
-            validate_long_context(self._logger, runner, reference_runner, self._max_gen_tokens)
+            validate_long_context(self._logger, runner, reference_runner, self._context_length)
 
     def weight_quantize_models(self):
         """Write DQL weights for the split components using external data."""
@@ -905,6 +892,7 @@ class QwenModelExporter(OnnxModelExporterBase):
             output = self._quantize_dir / path.name
             self._save_large_external_model(model, output)
             self._export_paths[comp] = output
+            self._component_precision[comp] = "gptq-int4" if self._gptq_checkpoint is not None else f"int{bits}"
 
     def export_torq(
         self,
@@ -941,22 +929,17 @@ class QwenModelExporter(OnnxModelExporterBase):
         if self._split_model:
             skip = list(skip) + ["model"]
 
+        components = {
+            comp: "transformer" if comp == "model" and self._split_lm_head else path.stem
+            for comp, path in self._export_paths.items() if comp not in skip
+        }
+        component_flags, asset_flags = self._compile_flags(
+            components, self._compile_flags_entry(compiler_path), compiler_path, list(torq_compile_args or [])
+        )
+
         if self._torq_dir.exists():
-            shutil.rmtree(
-                self._torq_dir,
-                ignore_errors=True,
-            )
-
-        self._torq_dir.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        flags_entry = select_compile_flags_entry(
-            read_compile_flags_file(self._compile_flags_file()),
-            get_iree_version(compiler_path),
-        )
-        common_flags = list(flags_entry.get("common") or [])
+            shutil.rmtree(self._torq_dir, ignore_errors=True)
+        self._torq_dir.mkdir(parents=True, exist_ok=True)
 
         for comp, onnx_path in self._export_paths.items():
             if comp in skip:
@@ -988,18 +971,12 @@ class QwenModelExporter(OnnxModelExporterBase):
                 None,
             )
 
-            name = "transformer" if comp == "model" and self._split_lm_head else Path(onnx_path).stem
-            compiler_args = (
-                common_flags
-                + list(flags_entry.get(name) or [])
-                + list(torq_compile_args or [])
-            )
-
+            name = components[comp]
             compile_torq_model(
                 onnx_path,
                 self._torq_dir,
                 opset=opset,
-                compiler_args=compiler_args,
+                compiler_args=component_flags[comp],
                 use_binary=use_binary,
                 local_compile=local_compile,
                 compiler_path=compiler_path,
@@ -1019,8 +996,8 @@ class QwenModelExporter(OnnxModelExporterBase):
             )
 
         variant = self._quantize_dir if self._weight_quantization else self._export_dir
-        self._stage_compiled_assets({variant}, common_flags + list(torq_compile_args or []))
-        self._name_trimmed_lm_head()
+        self._stage_compiled_assets({variant}, asset_flags)
+        self._record_component_compile_flags(component_flags)
 
 
 def _resolve_gptq_checkpoint(args: argparse.Namespace) -> Path | None:
@@ -1063,25 +1040,32 @@ def export_qwen_from_args(args: argparse.Namespace) -> None:
         None if args.weight_quantization == "none" else args.weight_quantization
     )
     if weight_quantization and not args.split_lm_head and not args.split_model:
+        logging.getLogger(__name__).warning(
+            "--weight-quantization %s requires --split-lm-head or --split-model; exporting unquantized weights",
+            weight_quantization,
+        )
         weight_quantization = None
 
     exporter = QwenModelExporter(
         static_models=not args.dynamic_models,
         hf_repo=hf_repo,
         hf_repo_subdir=args.hf_repo_subdir,
-        max_gen_tokens=args.max_gen_tokens,
+        context_length=args.context_length,
         models_dir=args.models_dir,
         onnx_source_dir=args.onnx_source_dir,
         show_model_info=args.show_model_info,
         split_model=args.split_model,
         split_lm_head=args.split_lm_head,
         weight_quantization=weight_quantization,
-        gptq_checkpoint=None if args.view_graph_edits else _resolve_gptq_checkpoint(args),
     )
+    exporter.configure_batch_prefill(args)
     exporter.set_graph_edit_harness(GraphEditHarness.from_args(args))
     if args.view_graph_edits:
         print(render_graph_edit_plan(exporter.describe_graph_edits()))
         return
+
+    if weight_quantization == "int4":
+        exporter._gptq_checkpoint = _resolve_gptq_checkpoint(args)
 
     # The generic ONNX cleanup serializes the whole model in memory. The Qwen
     # models have more than 2 GB of fp32 weights, so the cleanup cannot run.

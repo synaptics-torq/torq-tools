@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright © 2026 Synaptics Incorporated.
 
+import json
 import ml_dtypes
 import numpy as np
 import pytest
@@ -42,7 +43,7 @@ def test_runtime_assets_survive_all_export_stages(tmp_path, monkeypatch, static,
     monkeypatch.setattr(exporter, "make_static", lambda: None)
 
     def write_flags(directory, **kwargs):
-        (directory / "compile_flags.json").write_text(directory.name)
+        (directory / "compile_flags.json").write_text(json.dumps({"flags": [directory.name]}))
 
     monkeypatch.setattr(exporter, "_write_compile_flags_snapshot", write_flags)
     monkeypatch.setattr(me, "export_torq", lambda *args, **kwargs: None)
@@ -62,7 +63,7 @@ def test_runtime_assets_survive_all_export_stages(tmp_path, monkeypatch, static,
         if directory.name == "compiled":
             assert not (directory / "compile_flags.json").exists()
         else:
-            assert (directory / "compile_flags.json").read_text() == directory.name
+            assert json.loads((directory / "compile_flags.json").read_text())["flags"] == [directory.name]
     expected = tmp_path / "expected.npy"
     dtype = ml_dtypes.bfloat16 if convert_io else np.float32
     np.save(expected, np.ones((2, 4), dtype=dtype))
@@ -73,11 +74,13 @@ def test_copy_runtime_assets_can_skip_tables_and_copy_to_itself(tmp_path):
     exporter = StubExporter(tmp_path, {})
     source = tmp_path / "source"
     source.mkdir()
-    (source / "config.json").write_text("{}")
+    source_config = {"hidden_size": 8}
+    (source / "config.json").write_text(json.dumps(source_config))
     np.save(source / "table.npy", np.zeros(1))
     destination = tmp_path / "destination"
     exporter._copy_runtime_assets(destination, source, include_npy_data=False)
-    assert (destination / "config.json").read_text() == "{}"
+    assert json.loads((destination / "config.json").read_text()) == source_config
+    assert json.loads((source / "config.json").read_text()) == source_config
     assert not (destination / "table.npy").exists()
     exporter._copy_runtime_assets(source, source)
-    assert (source / "config.json").read_text() == "{}"
+    assert json.loads((source / "config.json").read_text()) == source_config

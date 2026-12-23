@@ -34,5 +34,82 @@
       "--torq-disable-slicing",
       "--torq-prefetch-algorithm=stream-schedule"
     ]
+  },
+  "3.0.0": {
+    "common": [
+      "--torq-enable-annotate-tied-operands",
+      "--torq-enable-split-constants-optimization",
+      "--iree-flow-inline-constants-max-byte-length=300000000",
+      "--torq-convert-dtypes",
+      "--torq-convert-io-dtype",
+      "--torq-disable-slicing",
+      "--torq-prefetch-algorithm=stream-schedule"
+    ],
+    "batch_prefill": {
+      "google/gemma-3-270m": {
+        "fp32": {
+          "256": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,17,25,29,33,54,60,65,80,86,92,120,128"
+            ]
+          },
+          "2048": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,17,25,29,33,54,60,65,80,86,92,120,128"
+            ]
+          }
+        },
+        "w8a8": {
+          "256": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,33,42,44,70,82,84,99,125,128"
+            ]
+          },
+          "2048": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,33,42,44,70,82,84,99,125,128"
+            ]
+          }
+        }
+      },
+      "google/gemma-3-270m-it": {
+        "fp32": {
+          "256": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,17,25,29,33,54,60,65,80,86,92,120,128"
+            ]
+          },
+          "2048": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,17,25,29,33,54,60,65,80,86,92,120,128"
+            ]
+          }
+        },
+        "w8a8": {
+          "256": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,33,42,44,70,82,84,99,125,128"
+            ]
+          },
+          "2048": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,33,42,44,70,82,84,99,125,128"
+            ]
+          }
+        },
+        "gptq-int4": {
+          "256": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,16,31,54,55,65,80,86,92,120,121,128"
+            ]
+          },
+          "2048": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,16,31,54,55,65,80,86,92,120,121,128"
+            ]
+          }
+        }
+      }
+    }
   }
 }

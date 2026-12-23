@@ -28,7 +28,7 @@ def infer_moonshine(args: argparse.Namespace):
     configure_logging(args.logging)
     logger = logging.getLogger("Moonshine")
     logger.info("Starting demo...")
-    runner = load_moonshine(args.model_dir, args.model_size, args.max_inp_len, args.max_dec_len, args.threads)
+    runner = load_moonshine(args.model_dir, args.model_size, args.max_inp_len, n_threads=args.threads)
     tokenizer_file = hf_hub_download(f"UsefulSensors/moonshine-{args.model_size}", "tokenizer.json")
     tokenizer = Tokenizer.from_file(tokenizer_file)
     try:

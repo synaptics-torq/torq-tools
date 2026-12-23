@@ -5,13 +5,16 @@ from pathlib import Path
 from dataclasses import replace
 
 import numpy as np
+import pytest
 
 from torq.inference.transformers import (
+    batch_prefill_sizes,
     DecoderOnlyConfig,
     DynamicDecoderOnlyRunner,
     StaticDecoderOnlyRunner,
 )
 from torq.models.gemma3._inference import Gemma3Dynamic
+from torq.models.liquid._inference import LiquidStatic
 from torq.models.smollm2._inference import SmolLM2Dynamic
 
 
@@ -86,7 +89,7 @@ class _DemoDynamic(_DemoMixin, DynamicDecoderOnlyRunner):
             model,
             _CONFIG,
             max_prompt_tokens=4,
-            max_gen_tokens=3,
+            max_new_tokens=3,
             tokenizer=_FakeTokenizer(),
             sys_prompt=None,
             include_position_ids=include_position_ids,
@@ -126,7 +129,7 @@ class _DemoStatic(_DemoMixin, StaticDecoderOnlyRunner):
             model,
             _CONFIG,
             max_prompt_tokens=4,
-            max_gen_tokens=7,
+            context_length=7,
             tokenizer=_FakeTokenizer(),
             sys_prompt=None,
             combined_kv_io=combined_kv_io,
@@ -175,6 +178,18 @@ def test_static_runner_builds_combined_and_separate_cache_shapes():
     assert len(separate._kv_cache) == 4
     assert separate._kv_cache["past_key_values.0.key"].shape == (1, 3, 7, 5)
 
+    for runner in (combined, separate):
+        assert runner.run("12", token_limit=3) == "3,3"
+        assert {name: value.shape for name, value in runner._init_cache().items()} == {
+            name: value.shape for name, value in runner._kv_cache.items()
+        }
+        assert runner.run("12") == "3,3,3,3,3,3"
+
+
+def test_dynamic_token_limit_only_applies_to_one_run():
+    runner = _DemoDynamic(_FakeRunner(), include_position_ids=True)
+    assert runner.run("12", token_limit=1) == "3"
+    assert runner.run("12") == "3,3,3"
 
 
 class _RowsRunner(_FakeRunner):
@@ -184,6 +199,15 @@ class _RowsRunner(_FakeRunner):
         logits, *cache = super().infer(inputs)
         pos = inputs["position_ids"].item()
         return [logits, *(np.full(c[:, :1].shape, pos + 1, np.float32) for c in cache)]
+
+
+class _HiddenStateRunner(_FakeRunner):
+    def infer(self, inputs):
+        _, *cache = super().infer(inputs)
+        count = inputs["input_ids"].shape[1]
+        hidden = np.zeros((1, count, 5), np.float32)
+        hidden[0, -1, 0] = count
+        return [hidden, *cache]
 
 
 def test_static_runner_writes_read_only_cache_rows_at_their_position():
@@ -322,7 +346,87 @@ def test_smollm2_stop_rules_are_preserved():
     assert runner._stop_decoding(7, [7]) is None
 
 
-def test_static_runner_wraps_each_ring_independently():
+def test_symbolic_prefill_chunks_one_model_and_checks_context(monkeypatch):
+    class ReadOnlyRunner(_FakeRunner):
+        def infer(self, inputs):
+            logits, *_ = super().infer(inputs)
+            ids = inputs["input_ids"]
+            rows = np.broadcast_to(ids[:, :, None, None], (1, ids.shape[1], 6, 5)).copy()
+            return [logits, rows, rows.copy()]
+
+    model = ReadOnlyRunner()
+    monkeypatch.setattr("torq.inference.transformers.batch_prefill_sizes", lambda model: (1, 3))
+    runner = _DemoStatic(model)
+    sampled = []
+    runner.sample_next_token = lambda logits: sampled.append(logits) or 0
+    _, position = runner._prefill_prompt(list(range(1, 8)))
+    assert position == 7
+    assert len(sampled) == 1  # only the final chunk is sampled
+    assert [call["input_ids"].shape[1] for call in model.calls] == [3, 3, 1]
+    assert [int(call["position_ids"][0, 0]) for call in model.calls] == [0, 3, 6]
+    for cache in runner._kv_cache.values():
+        np.testing.assert_array_equal(cache[0, :, 0, 0], range(1, 8))
+    with pytest.raises(ValueError, match="context capacity"):
+        runner._prefill_prompt([1, 2], start_seq_len=6)
+    with pytest.raises(ValueError, match="context capacity"):
+        runner._llm_step(1, 7)
+    assert len(model.calls) == 3
+    # A per-call generation limit does not shrink the context.
+    runner._run([1, 2, 3, 4], token_limit=2)
+    runner._prefill_prompt(list(range(1, 8)))
+    with pytest.raises(ValueError, match="companion"):
+        _DemoStatic(model, prefill_model=_FakeRunner(), prefill_size=3)
+
+
+def test_symbolic_split_head_receives_only_final_hidden_row(monkeypatch):
+    model = _HiddenStateRunner()
+    monkeypatch.setattr("torq.inference.transformers.batch_prefill_sizes", lambda model: (1, 2))
+    head = _FakeLMHead(3)
+    runner = _DemoStatic(model, lm_head=head)
+    sampled = []
+    runner.sample_next_token = lambda logits: sampled.append(logits) or 0
+
+    _, position = runner._prefill_prompt([1, 2, 3, 4])
+
+    assert position == 4
+    assert [call["input_ids"].shape[1] for call in model.calls] == [2, 2]
+    assert len(head.calls) == 1
+    hidden = head.calls[0]["last_hidden_states"]
+    assert hidden.shape == (1, 1, 5)
+    assert hidden[0, 0, 0] == 2
+    assert len(sampled) == 1
+
+
+def test_liquid_symbolic_split_head_skips_intermediate_sampling():
+    model = _HiddenStateRunner()
+    head = _FakeLMHead(3)
+    runner = LiquidStatic.__new__(LiquidStatic)
+    runner._model = model
+    runner._token_embeddings = None
+    runner._token_id_lut = None
+    runner._lm_head = head
+    runner._hidden_states_name = "last_hidden_states"
+    runner._kv_cache = {"past_key_values.0.key_value": np.zeros((1, 7, 3, 5), np.float32)}
+    runner._kv_cache_len = 7
+    runner._input_names = set()
+    runner._batch_prefill_sizes = (1, 2)
+    runner._context_length = 7
+    sampled = []
+    runner.sample_next_token = lambda logits: sampled.append(logits) or 0
+
+    _, position = runner._prefill_prompt([1, 2, 3, 4])
+
+    assert position == 4
+    assert [call["input_ids"].shape[1] for call in model.calls] == [2, 2]
+    assert len(head.calls) == 1
+    hidden = head.calls[0]["last_hidden_states"]
+    assert hidden.shape == (1, 1, 5)
+    assert hidden[0, 0, 0] == 2
+    assert len(sampled) == 1
+
+
+@pytest.mark.parametrize("count, expected", [(3, [2, 3, 1]), (5, [5, 3, 4])])
+def test_static_runner_wraps_each_ring_independently(count, expected):
     runner = _DemoStatic(_FakeRunner())
     runner._ring_caches = frozenset({"ring"})
     runner._kv_cache = {
@@ -331,10 +435,94 @@ def test_static_runner_wraps_each_ring_independently():
         # A full conv state (LFM2) that is shorter than the context on the rows axis.
         "conv": np.zeros((1, 4, 3), np.float32),
     }
-    values = np.arange(3, dtype=np.float32).reshape(1, 3, 1, 1) + 1
-    rows = np.broadcast_to(values, (1, 3, 6, 5)).copy()
+    values = np.arange(count, dtype=np.float32).reshape(1, count, 1, 1) + 1
+    rows = np.broadcast_to(values, (1, count, 6, 5)).copy()
     conv = np.arange(12, dtype=np.float32).reshape(1, 4, 3)
+    if count > 3:
+        # Static companions were not built to mask a window inside a chunk.
+        with pytest.raises(ValueError, match="capacity"):
+            runner._update_cache([rows, rows, conv], 2)
+        runner._batch_prefill_sizes = (1, count)
     runner._update_cache([rows, rows, conv], 2)
-    np.testing.assert_array_equal(runner._kv_cache["ring"][0, :, 0, 0], [2, 3, 1])
-    np.testing.assert_array_equal(runner._kv_cache["global"][0, :, 0, 0], [0, 0, 1, 2, 3, 0, 0])
+    np.testing.assert_array_equal(runner._kv_cache["ring"][0, :, 0, 0], expected)
+    np.testing.assert_array_equal(runner._kv_cache["global"][0, 2:2+count, 0, 0], range(1, count+1))
     np.testing.assert_array_equal(runner._kv_cache["conv"], conv)
+
+
+def test_symbolic_onnx_uses_validation_sizes_without_config(tmp_path):
+    import onnx
+    from torq.inference.runners import ORTInferenceRunner
+
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("Identity", ["input_ids"], ["output"])],
+        "main",
+        [onnx.helper.make_tensor_value_info("input_ids", onnx.TensorProto.INT64, [1, "sequence_length"])],
+        [onnx.helper.make_tensor_value_info("output", onnx.TensorProto.INT64, [1, "sequence_length"])],
+    )
+    path = tmp_path / "transformer.onnx"
+    onnx.save(onnx.helper.make_model(graph), path)
+    assert batch_prefill_sizes(ORTInferenceRunner(path)) == (1, 3, 8)
+
+
+@pytest.mark.parametrize("name", ["transformer.vmfb", "lm_head.vmfb.trim"])
+def test_ort_runner_rejects_compiled_models(tmp_path, name):
+    from torq.inference.runners import ORTInferenceRunner
+
+    with pytest.raises(ValueError, match="Run compiled VMFBs with torq-examples"):
+        ORTInferenceRunner(tmp_path / name)
+
+
+@pytest.mark.parametrize(
+    "dynamic, limit_flag",
+    [
+        (False, "--context-length"),
+        (True, "--max-new-tokens"),
+    ],
+)
+def test_qwen_cli_loads_onnx(dynamic, limit_flag, monkeypatch, capsys):
+    import argparse
+
+    from torq.models.qwen.infer import QwenDynamic, QwenStatic, add_qwen_infer_args, infer_qwen
+
+    class Runner:
+        def run(self, prompt, token_limit):
+            assert token_limit == 32
+            return prompt
+
+    def load(model_path, *, max_inp_len, n_threads, **limits):
+        assert (model_path, max_inp_len, n_threads) == ("model.onnx", None, 2)
+        assert limits == {"max_new_tokens" if dynamic else "context_length": 32}
+        return Runner()
+
+    model_cls = QwenDynamic if dynamic else QwenStatic
+    monkeypatch.setattr(model_cls, "from_onnx", staticmethod(load))
+    parser = argparse.ArgumentParser()
+    add_qwen_infer_args(parser)
+    args = ["-m", "model.onnx", limit_flag, "32", "-j", "2", "Hello"]
+    if dynamic:
+        args.append("--dynamic-model")
+
+    infer_qwen(parser.parse_args(args))
+
+    assert capsys.readouterr().out == "Hello\n"
+
+
+@pytest.mark.parametrize(
+    "flags, error",
+    [
+        ([], "positive --context-length"),
+        (["--max-new-tokens", "32"], "--max-new-tokens requires --dynamic-model"),
+        (["--dynamic-model", "--context-length", "32"], "--context-length requires a static model"),
+    ],
+)
+def test_qwen_cli_rejects_token_limits_for_the_wrong_mode(flags, error):
+    import argparse
+
+    from torq.models.qwen.infer import add_qwen_infer_args, infer_qwen
+
+    parser = argparse.ArgumentParser()
+    add_qwen_infer_args(parser)
+    args = parser.parse_args(["-m", "model.onnx", *flags, "Hello"])
+
+    with pytest.raises(ValueError, match=error):
+        infer_qwen(args)

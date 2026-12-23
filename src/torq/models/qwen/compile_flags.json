@@ -36,5 +36,66 @@
     "lm_head": [
       "--torq-prefetch-algorithm=stream-schedule"
     ]
+  },
+  "3.0.0": {
+    "common": [
+      "--torq-enable-annotate-tied-operands",
+      "--torq-enable-split-constants-optimization",
+      "--iree-flow-inline-constants-max-byte-length=300000000",
+      "--torq-convert-dtypes",
+      "--torq-convert-io-dtype",
+      "--torq-disable-slicing",
+      "--torq-dma-in-mtu=6",
+      "--torq-dma-out-mtu=6"
+    ],
+    "transformer": [
+      "--torq-max-nss-programs-size=12582912",
+      "--torq-prefetch-algorithm=stream-schedule"
+    ],
+    "lm_head": [
+      "--torq-prefetch-algorithm=stream-schedule"
+    ],
+    "batch_prefill": {
+      "Qwen/Qwen2.5-0.5B-Instruct": {
+        "gptq-int4": {
+          "256": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,18,36,46,54,72,90,108,126"
+            ],
+            "common": [
+              "--torq-max-nss-programs-size=402653184"
+            ]
+          },
+          "2048": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,18,36,46,54,72,90,108,126"
+            ],
+            "common": [
+              "--torq-max-nss-programs-size=402653184"
+            ]
+          }
+        }
+      },
+      "Qwen/Qwen3-0.6B": {
+        "gptq-int4": {
+          "256": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,16,31,50,65,80,92,128"
+            ],
+            "common": [
+              "--torq-max-nss-programs-size=402653184"
+            ]
+          },
+          "2048": {
+            "decoder": [
+              "--torq-batch-sizes=1,4,16,31,50,65,80,92,128"
+            ],
+            "common": [
+              "--torq-max-nss-programs-size=402653184"
+            ]
+          }
+        }
+      }
+    }
   }
 }

@@ -11,7 +11,7 @@ from .arithmetic import (
     ReplaceInt64FloatCast,
 )
 from .artifacts import ComputeDequantizedLUT, ExtractConstantLUT, MaterializeTiedLMHead, SplitLMHead, TakeLastToken, TrimLMHeadVocab
-from .conv import DecomposeStridedConv1D, FoldConvBatchNorm, WidenStridedDepthwiseConv
+from .conv import DecomposeDepthwiseConv1D, DecomposeStridedConv1D, FoldConvBatchNorm, WidenStridedDepthwiseConv
 from .mixins import CommonGraphEditsMixin, DecoderGraphEditor
 from .padding import AbsorbPadding, ReplacePadWithConcat, RewriteNegativePads
 from .rnn import DecomposeBidirectionalRnn
@@ -25,6 +25,7 @@ from .shape import (
     EliminateSingletonGatherUnsqueeze,
     EliminateTranspose,
     SplitRotarySlices,
+    ResolveAttentionReshape,
 )
 from .transformer import (
     AddCurrLenInput,
@@ -68,6 +69,7 @@ __all__ = [
     "EliminateExpand",
     "EliminateTranspose",
     "SplitRotarySlices",
+    "ResolveAttentionReshape",
     "RetargetCrossAttnKeyLayout",
     "CollapseReshapeChain",
     "CollapseUnrolledConcat",
@@ -83,6 +85,7 @@ __all__ = [
     "ReplacePadWithConcat",
     "WidenStridedDepthwiseConv",
     "DecomposeStridedConv1D",
+    "DecomposeDepthwiseConv1D",
     "FoldConvBatchNorm",
     "DecomposeBidirectionalRnn",
     "CombineKVCacheMixin",

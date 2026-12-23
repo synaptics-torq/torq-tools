@@ -20,6 +20,25 @@ from support.model_export import StubExporter
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize(
+    ("static_models", "weight_quantization", "variant"),
+    [(True, None, "fp32/static"), (False, None, "fp32/dynamic"), (True, "int4", "quantized/static")],
+)
+def test_qwen_compiled_dir_is_inside_onnx_variant(tmp_path, static_models, weight_quantization, variant):
+    from torq.models.qwen.export import QwenModelExporter
+
+    exporter = QwenModelExporter.__new__(QwenModelExporter)
+    exporter._onnx_source_dir = tmp_path
+    exporter._models_dir = tmp_path
+    exporter._model_dtype = "fp32"
+    exporter._static_models = static_models
+    exporter._weight_quantization = weight_quantization
+
+    _, _, _, compiled_dir = exporter._setup_dirs()
+
+    assert compiled_dir == tmp_path / "export" / "onnx" / variant / "compiled"
+
+
 def test_qwen_weight_quantization_preserves_fp32_onnx(tmp_path, monkeypatch):
     from torq.models.qwen.export import QwenModelExporter
 
@@ -42,6 +61,7 @@ def test_qwen_weight_quantization_preserves_fp32_onnx(tmp_path, monkeypatch):
     exporter._export_dir = source
     exporter._quantize_dir = tmp_path / "quantized"
     exporter._export_paths = {"model": path}
+    exporter._component_precision = {}
     exporter._weight_quantization = "int4"
     exporter._split_model = False
     exporter._gptq_checkpoint = None
@@ -49,6 +69,7 @@ def test_qwen_weight_quantization_preserves_fp32_onnx(tmp_path, monkeypatch):
 
     exporter.weight_quantize_models()
 
+    assert exporter._component_precision["model"] == "int4"
     quantized = exporter._export_paths["model"]
     assert quantized.parent == exporter._quantize_dir
     onnx.checker.check_model(quantized, full_check=True)
