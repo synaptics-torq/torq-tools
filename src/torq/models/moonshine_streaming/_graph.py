@@ -142,6 +142,24 @@ class MoonshineStreamingOnnxGraphEditor(OnnxGraphEditor, CommonGraphEditsMixin, 
             .mask_future_attn_scores(cur_len, max_tokens)
         )
 
+        # A fused Torq dispatch supports at most 64 input and output bindings.
+        if len(self._graph.inputs) + len(self._graph.outputs) > 64:
+            self._pack_cross_kv_inputs()
+
+    def _pack_cross_kv_inputs(self):
+        inputs = self._graph.inputs
+        cache = [tensor for tensor in inputs if tensor.name.startswith(("k_cross_", "v_cross_"))]
+        first = inputs.index(cache[0])
+        packed = gs.Variable("cross_kv", dtype=cache[0].dtype, shape=[len(cache), *cache[0].shape[1:]])
+        indices = [gs.Constant(f"cross_kv_index_{i}", np.array([i], dtype=np.int64)) for i in range(len(cache) + 1)]
+        for i, tensor in enumerate(cache):
+            self._graph.layer(
+                name=f"slice_{tensor.name}", op="Slice",
+                inputs=[packed, indices[i], indices[i + 1]], outputs=[tensor],
+            )
+        inputs[first:first + len(cache)] = [packed]
+        self._graph.toposort()
+
     def clear_intermediate_shapes(self):
         """Clear shape annotations on all non-input tensors so shape inference recomputes them."""
         graph_inputs = {t.name for t in self._graph.inputs}
